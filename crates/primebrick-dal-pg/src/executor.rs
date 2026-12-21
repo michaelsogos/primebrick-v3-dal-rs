@@ -370,6 +370,21 @@ fn decode_cell(row: &tokio_postgres::Row, i: usize, ty: &Type) -> Result<Value, 
             }
             None => Value::Null,
         },
+        Type::NUMERIC => match row.get::<_, Option<NumericText>>(i) {
+            Some(n) => Value::Decimal(primebrick_decimal::from_string(n.0.as_str())),
+            None => Value::Null,
+        },
+        Type::DATE => match row.get::<_, Option<time::Date>>(i) {
+            // hydration pin: date columns hydrate as ISO strings, NEVER a
+            // datetime — the reference pin (date is not a Date)
+            Some(d) => Value::string(format!(
+                "{:04}-{:02}-{:02}",
+                d.year(),
+                d.month() as u8,
+                d.day()
+            )),
+            None => Value::Null,
+        },
         Type::FLOAT4 => match row.get::<_, Option<f32>>(i) {
             Some(n) => Value::Number(n as f64),
             None => Value::Null,
@@ -380,6 +395,142 @@ fn decode_cell(row: &tokio_postgres::Row, i: usize, ty: &Type) -> Result<Value, 
         },
         ref other => return Err(format!("decode_cell: unmapped column type {other}")),
     })
+}
+
+/// PG numeric binary codec — base-10000 digits, documented wire format:
+/// u16 ndigits, i16 weight (base-10000 digit positions relative to the
+/// decimal point), u16 sign (0x0000 positive / 0x4000 negative), u16 dscale
+/// (displayed fractional digits), then ndigits big-endian u16 digits.
+/// Decode produces the exact scale-preserving string — never a float
+/// intermediate, never precision erosion (the RS-W04 doctrine, binary twin).
+pub fn numeric_binary_to_string(raw: &[u8]) -> Result<String, String> {
+    if raw.len() < 8 {
+        return Err("numeric binary: truncated header".to_string());
+    }
+    let ndigits = u16::from_be_bytes([raw[0], raw[1]]) as usize;
+    let weight = i16::from_be_bytes([raw[2], raw[3]]) as i32;
+    let sign = u16::from_be_bytes([raw[4], raw[5]]);
+    let dscale = u16::from_be_bytes([raw[6], raw[7]]) as usize;
+    if raw.len() < 8 + ndigits * 2 {
+        return Err("numeric binary: truncated digits".to_string());
+    }
+    let mut digits = Vec::with_capacity(ndigits);
+    for i in 0..ndigits {
+        digits.push(u16::from_be_bytes([raw[8 + i * 2], raw[9 + i * 2]]));
+    }
+    // Reconstruct: digit at index i carries value digits[i] × 10000^(weight-i).
+    // Integer part: indices with position >= 0 (i <= weight); fractional: the rest.
+    let mut int_part = String::new();
+    if weight < 0 {
+        int_part.push('0');
+    } else {
+        for i in 0..=(weight as usize) {
+            let d = if i < digits.len() { digits[i] } else { 0 };
+            if int_part.is_empty() {
+                int_part.push_str(&d.to_string());
+            } else {
+                int_part.push_str(&format!("{d:04}"));
+            }
+        }
+    }
+    // fractional groups — cover the display scale AND any stored digits beyond it
+    let first_frac_idx = weight + 1;
+    let stored_frac_groups = if digits.len() as i32 > first_frac_idx {
+        (digits.len() as i32 - first_frac_idx) as usize
+    } else {
+        0
+    };
+    let frac_groups = dscale.div_ceil(4).max(stored_frac_groups);
+    let mut frac_raw = String::new();
+    for g in 0..frac_groups {
+        let idx = first_frac_idx + g as i32;
+        let d = if idx >= 0 && (idx as usize) < digits.len() {
+            digits[idx as usize]
+        } else {
+            0
+        };
+        frac_raw.push_str(&format!("{d:04}"));
+    }
+    while frac_raw.len() < dscale {
+        frac_raw.push('0');
+    }
+    let frac_part = frac_raw[..dscale].to_string();
+    let mut out = String::new();
+    if sign == 0x4000 {
+        out.push('-');
+    }
+    out.push_str(&int_part);
+    if dscale > 0 {
+        out.push('.');
+        out.push_str(&frac_part);
+    }
+    Ok(out)
+}
+
+/// Encode a scale-preserving decimal string into PG numeric binary — the
+/// exact inverse, used for filter/parameter binding against numeric columns.
+pub fn numeric_string_to_binary(text: &str) -> Result<Vec<u8>, String> {
+    let (neg, body) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let (int_str, frac_str) = match body.split_once('.') {
+        Some((i, f)) => (i.to_string(), f.to_string()),
+        None => (body.to_string(), String::new()),
+    };
+    if !int_str.chars().all(|c| c.is_ascii_digit()) || !frac_str.chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(format!("numeric encode: malformed input {text}"));
+    }
+    let dscale = frac_str.len() as u16;
+    // align: integer padded left to a multiple of 4 digits, frac padded right
+    let int_padded = format!("{}{}", "0".repeat((4 - int_str.len() % 4) % 4), int_str);
+    let frac_padded = format!("{}{}", frac_str, "0".repeat((4 - frac_str.len() % 4) % 4));
+    let int_groups: Vec<u16> = if int_padded.chars().all(|c| c == '0') {
+        Vec::new()
+    } else {
+        (0..int_padded.len() / 4)
+            .map(|i| {
+                int_padded[i * 4..i * 4 + 4]
+                    .parse::<u16>()
+                    .map_err(|e| e.to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let frac_groups: Vec<u16> = (0..frac_padded.len() / 4)
+        .map(|i| {
+            frac_padded[i * 4..i * 4 + 4]
+                .parse::<u16>()
+                .map_err(|e| e.to_string())
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // strip leading zero int groups (weight adjusts) and trailing zero frac groups
+    let mut start = 0;
+    while start < int_groups.len() && int_groups[start] == 0 {
+        start += 1;
+    }
+    let int_groups = &int_groups[start..];
+    let mut frac_groups = frac_groups;
+    while frac_groups.last() == Some(&0) {
+        frac_groups.pop();
+    }
+    let weight = int_groups.len() as i16 - 1;
+    let mut digits: Vec<u16> = Vec::new();
+    digits.extend_from_slice(int_groups);
+    digits.extend_from_slice(&frac_groups);
+    // trailing zero groups carry no value
+    while digits.last() == Some(&0) && !digits.is_empty() {
+        digits.pop();
+    }
+    let mut out = Vec::with_capacity(8 + digits.len() * 2);
+    out.extend_from_slice(&(digits.len() as u16).to_be_bytes());
+    out.extend_from_slice(&weight.to_be_bytes());
+    out.extend_from_slice(&(if neg { 0x4000u16 } else { 0u16 }).to_be_bytes());
+    out.extend_from_slice(&dscale.to_be_bytes());
+    for d in digits {
+        out.extend_from_slice(&d.to_be_bytes());
+    }
+    Ok(out)
 }
 
 /// jsonb binary codec — version byte 1 + utf8 json text (the documented PG
@@ -406,6 +557,44 @@ impl<'a> tokio_postgres::types::FromSql<'a> for JsonbText {
     fn accepts(ty: &Type) -> bool {
         matches!(*ty, Type::JSON | Type::JSONB)
     }
+}
+
+#[derive(Debug)]
+pub struct NumericText(pub String);
+
+impl<'a> tokio_postgres::types::FromSql<'a> for NumericText {
+    fn from_sql(
+        ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let _ = ty;
+        numeric_binary_to_string(raw)
+            .map(NumericText)
+            .map_err(|e| e.into())
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        matches!(*ty, Type::NUMERIC)
+    }
+}
+
+impl ToSql for NumericText {
+    fn to_sql(
+        &self,
+        ty: &Type,
+        out: &mut bytes::BytesMut,
+    ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>> {
+        let _ = ty;
+        let bytes = numeric_string_to_binary(&self.0)?;
+        out.extend_from_slice(&bytes);
+        Ok(tokio_postgres::types::IsNull::No)
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        matches!(*ty, Type::NUMERIC)
+    }
+
+    tokio_postgres::types::to_sql_checked!();
 }
 
 impl ToSql for JsonbText {
@@ -461,6 +650,38 @@ pub fn bind_typed(value: &Value, pg_type: &str) -> Result<Box<dyn ToSql + Sync>,
             Value::Null => None::<time::OffsetDateTime>,
             Value::Instant(t) => Some(*t),
             other => return Err(format!("bind timestamptz: unexpected {other:?}")),
+        }),
+        "numeric" | "decimal" => Box::new(match value {
+            Value::Null => None::<NumericText>,
+            Value::Str(txt) => Some(NumericText(txt.clone())),
+            Value::Decimal(d) => Some(NumericText(primebrick_decimal::to_pg(d.clone()))),
+            Value::Number(n) => Some(NumericText(format!("{n}"))),
+            Value::BigInt(i) => Some(NumericText(i.to_string())),
+            other => return Err(format!("bind numeric: unexpected {other:?}")),
+        }),
+        "date" => Box::new(match value {
+            Value::Null => None::<time::Date>,
+            Value::Str(txt) => {
+                let parts: Vec<&str> = txt.split('-').collect();
+                if parts.len() != 3 {
+                    return Err(format!("bind date: malformed ISO date {txt}"));
+                }
+                let year = parts[0]
+                    .parse::<i32>()
+                    .map_err(|e| format!("bind date: {e}"))?;
+                let month = parts[1]
+                    .parse::<u8>()
+                    .map_err(|e| format!("bind date: {e}"))?;
+                let day = parts[2]
+                    .parse::<u8>()
+                    .map_err(|e| format!("bind date: {e}"))?;
+                let month = time::Month::try_from(month).map_err(|e| format!("bind date: {e}"))?;
+                Some(
+                    time::Date::from_calendar_date(year, month, day)
+                        .map_err(|e| format!("bind date: {e}"))?,
+                )
+            }
+            other => return Err(format!("bind date: unexpected {other:?}")),
         }),
         "jsonb" | "json" => Box::new(match value {
             Value::Null => None::<JsonbText>,
@@ -1181,4 +1402,435 @@ pub async fn execute_restore(
     actor: &str,
 ) -> Result<primebrick_core::OrderedObject, DalError> {
     execute_soft_write(conn, meta, payload, actor, true).await
+}
+
+// ─── the read operations ────────────────────────────────────────────────────
+// Behavioral mirror of the reference read-path (transcribed from the python
+// port): scoping, hydration, error vocabulary, projection shape. Byte-exactness
+// of SELECT text is the sqlgen surface's contract, never this one's.
+
+fn uuid_v7_shaped(text: &str) -> bool {
+    // ^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$ case-insensitive
+    let b = text.as_bytes();
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &c) in b.iter().enumerate() {
+        match i {
+            8 | 13 | 18 | 23 => {
+                if c != b'-' {
+                    return false;
+                }
+            }
+            14 => {
+                if c != b'7' {
+                    return false;
+                }
+            }
+            19 => {
+                if !matches!(c, b'8' | b'9' | b'a' | b'b' | b'A' | b'B') {
+                    return false;
+                }
+            }
+            _ => {
+                if !c.is_ascii_hexdigit() {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn select_list(meta: &WriteEntityMeta) -> String {
+    meta.columns
+        .iter()
+        .map(|c| format!("{}.\"{}\" AS \"{}\"", meta.qualified(), c.name, c.name))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// deletedRecords scoping — EXCLUDED default (IS NULL), ONLY (IS NOT NULL),
+/// INCLUDED no constraint; absent deleted_at column → no scoping at all.
+fn deleted_scope(meta: &WriteEntityMeta, mode: Option<&str>) -> Option<String> {
+    let col = meta.col("deleted_at")?;
+    let q = format!("{}.\"{}\"", meta.qualified(), col.name);
+    match mode {
+        Some("ONLY") => Some(format!("{q} IS NOT NULL")),
+        None | Some("EXCLUDED") => Some(format!("{q} IS NULL")),
+        _ => None, // INCLUDED
+    }
+}
+
+pub struct ReadFilter {
+    pub field: String,
+    pub op: String,
+    pub value: Value,
+    pub operand: String,
+}
+
+pub struct ReadSort {
+    pub field: String,
+    pub dir: String,
+}
+
+/// Serializable descriptor chain → WHERE fragment. The operand of each filter
+/// prefixes ITS OWN fragment (first carries none) — exactly the reference
+/// chaining rule.
+fn render_filters(
+    meta: &WriteEntityMeta,
+    filters: &[ReadFilter],
+    vals: &mut Vec<Box<dyn ToSql + Sync>>,
+) -> Result<Option<String>, DalError> {
+    if filters.is_empty() {
+        return Ok(None);
+    }
+    let mut expr: Option<String> = None;
+    for f in filters {
+        let Some(col) = meta.by_name(&f.field) else {
+            return Err(validation_error(format!(
+                "unknown filter column/property {}",
+                f.field
+            )));
+        };
+        vals.push(bind_typed(&f.value, &col.pg_type).map_err(dal_plain)?);
+        let frag = format!(
+            "{}.\"{}\" {} ${}",
+            meta.qualified(),
+            col.name,
+            f.op,
+            vals.len()
+        );
+        let operand = if f.operand.is_empty() {
+            "AND"
+        } else {
+            f.operand.as_str()
+        };
+        expr = Some(match expr {
+            None => frag,
+            Some(prev) => format!("{prev} {operand} {frag}"),
+        });
+    }
+    Ok(expr)
+}
+
+fn render_sorting(
+    meta: &WriteEntityMeta,
+    sorting: &[ReadSort],
+) -> Result<Option<String>, DalError> {
+    if sorting.is_empty() {
+        return Ok(None);
+    }
+    let mut parts = Vec::new();
+    for srt in sorting {
+        let Some(col) = meta.by_name(&srt.field) else {
+            return Err(validation_error(format!(
+                "unknown sort column/property {}",
+                srt.field
+            )));
+        };
+        parts.push(format!("{}.\"{}\" {}", meta.qualified(), col.name, srt.dir));
+    }
+    Ok(Some(parts.join(", ")))
+}
+
+#[allow(clippy::too_many_arguments)] // the parameter list IS the reference signature
+fn build_read_select(
+    meta: &WriteEntityMeta,
+    filters: &[ReadFilter],
+    sorting: &[ReadSort],
+    deleted_records: Option<&str>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+    include_total_window: bool,
+    exists: bool,
+) -> Result<(String, Vec<Box<dyn ToSql + Sync>>), DalError> {
+    let mut vals: Vec<Box<dyn ToSql + Sync>> = Vec::new();
+    let mut where_parts: Vec<String> = Vec::new();
+    if let Some(scope) = deleted_scope(meta, deleted_records) {
+        where_parts.push(scope);
+    }
+    if let Some(frag) = render_filters(meta, filters, &mut vals)? {
+        where_parts.push(frag);
+    }
+    let where_sql = if where_parts.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", where_parts.join(" AND "))
+    };
+    if exists {
+        let inner = format!("SELECT 1 FROM {}{where_sql}", meta.qualified());
+        return Ok((format!("SELECT EXISTS({inner}) AS \"exists\""), vals));
+    }
+    let mut projection = select_list(meta);
+    if include_total_window {
+        projection.push_str(", COUNT(*) OVER() AS \"_total_records\"");
+    }
+    let mut sql = format!("SELECT {projection} FROM {}{where_sql}", meta.qualified());
+    if let Some(order) = render_sorting(meta, sorting)? {
+        sql.push_str(&format!(" ORDER BY {order}"));
+    }
+    if let Some(l) = limit {
+        sql.push_str(&format!(" LIMIT {l}"));
+    }
+    if let Some(o) = offset {
+        sql.push_str(&format!(" OFFSET {o}"));
+    }
+    Ok((sql, vals))
+}
+
+/// Full-row projection in select-list order, surrogate id INCLUDED — reads
+/// return complete rows. In the Rust port the decode layer already carries
+/// the hydration truth (uuid→string, date→ISO, jsonb→parsed), so hydration
+/// is the identity ordering pass — unknown keys pass through unchanged
+/// (window totals carry no entity-column contract) — the reference rule.
+fn hydrate_row(
+    meta: &WriteEntityMeta,
+    raw_row: &primebrick_core::OrderedObject,
+) -> primebrick_core::OrderedObject {
+    let _ = meta;
+    let mut out = primebrick_core::OrderedObject::new();
+    for (name, value) in raw_row.iter() {
+        out.insert(name, value.clone());
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn select_rows(
+    conn: &tokio_postgres::Client,
+    meta: &WriteEntityMeta,
+    filters: &[ReadFilter],
+    sorting: &[ReadSort],
+    deleted_records: Option<&str>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+    include_total_window: bool,
+) -> Result<Vec<primebrick_core::OrderedObject>, DalError> {
+    let (sql, vals) = build_read_select(
+        meta,
+        filters,
+        sorting,
+        deleted_records,
+        limit,
+        offset,
+        include_total_window,
+        false,
+    )?;
+    let refs = param_refs(&vals);
+    let rows = conn.query(&sql, &refs).await.map_err(pg_bare)?;
+    let mut out = Vec::new();
+    for row in &rows {
+        let raw = decode_row(row).map_err(dal_plain)?;
+        out.push(hydrate_row(meta, &raw));
+    }
+    Ok(out)
+}
+
+pub async fn execute_find_by_uuid(
+    conn: &tokio_postgres::Client,
+    meta: &WriteEntityMeta,
+    uuid_value: &str,
+    throw_if_not_found: bool,
+    deleted_records: Option<&str>,
+) -> Result<Option<primebrick_core::OrderedObject>, DalError> {
+    if !uuid_v7_shaped(uuid_value) {
+        return Err(validation_error(format!(
+            "findByUUID on {}: expected a uuid v7 value, got {uuid_value}",
+            meta.entity_class
+        )));
+    }
+    let uuid_col = meta.col("uuid").expect("uuid role");
+    let filters = vec![ReadFilter {
+        field: uuid_col.name.clone(),
+        op: "=".to_string(),
+        value: Value::string(uuid_value),
+        operand: "AND".to_string(),
+    }];
+    let rows = select_rows(
+        conn,
+        meta,
+        &filters,
+        &[],
+        deleted_records,
+        Some(1),
+        None,
+        false,
+    )
+    .await?;
+    if rows.is_empty() {
+        if throw_if_not_found {
+            return Err(not_found_error(format!(
+                "No {} found with uuid {uuid_value}",
+                meta.table
+            )));
+        }
+        return Ok(None);
+    }
+    Ok(Some(rows.into_iter().next().unwrap()))
+}
+
+pub async fn execute_find_by_id(
+    conn: &tokio_postgres::Client,
+    meta: &WriteEntityMeta,
+    id_value: &Value,
+    throw_if_not_found: bool,
+    deleted_records: Option<&str>,
+) -> Result<Option<primebrick_core::OrderedObject>, DalError> {
+    let pk = meta.col("id").expect("id role");
+    let filters = vec![ReadFilter {
+        field: pk.name.clone(),
+        op: "=".to_string(),
+        value: id_value.clone(),
+        operand: "AND".to_string(),
+    }];
+    let rows = select_rows(
+        conn,
+        meta,
+        &filters,
+        &[],
+        deleted_records,
+        Some(1),
+        None,
+        false,
+    )
+    .await?;
+    if rows.is_empty() {
+        let id_text = match id_value {
+            Value::BigInt(i) => i.to_string(),
+            Value::Number(n) => format!("{n}"),
+            other => format!("{other:?}"),
+        };
+        if throw_if_not_found {
+            return Err(not_found_error(format!(
+                "No {} found with id {id_text}",
+                meta.table
+            )));
+        }
+        return Ok(None);
+    }
+    Ok(Some(rows.into_iter().next().unwrap()))
+}
+
+pub async fn execute_find(
+    conn: &tokio_postgres::Client,
+    meta: &WriteEntityMeta,
+    filters: &[ReadFilter],
+    sorting: &[ReadSort],
+    throw_if_not_found: bool,
+    deleted_records: Option<&str>,
+) -> Result<Option<primebrick_core::OrderedObject>, DalError> {
+    let rows = select_rows(
+        conn,
+        meta,
+        filters,
+        sorting,
+        deleted_records,
+        Some(1),
+        None,
+        false,
+    )
+    .await?;
+    if rows.is_empty() {
+        if throw_if_not_found {
+            return Err(not_found_error(format!(
+                "No {} found matching filters",
+                meta.table
+            )));
+        }
+        return Ok(None);
+    }
+    Ok(Some(rows.into_iter().next().unwrap()))
+}
+
+pub async fn execute_find_all(
+    conn: &tokio_postgres::Client,
+    meta: &WriteEntityMeta,
+    filters: &[ReadFilter],
+    sorting: &[ReadSort],
+    deleted_records: Option<&str>,
+) -> Result<Vec<primebrick_core::OrderedObject>, DalError> {
+    select_rows(
+        conn,
+        meta,
+        filters,
+        sorting,
+        deleted_records,
+        None,
+        None,
+        false,
+    )
+    .await
+}
+
+pub async fn execute_find_by_page(
+    conn: &tokio_postgres::Client,
+    meta: &WriteEntityMeta,
+    page: i64,
+    records_per_page: i64,
+    filters: &[ReadFilter],
+    sorting: &[ReadSort],
+    deleted_records: Option<&str>,
+) -> Result<(Vec<primebrick_core::OrderedObject>, i64), DalError> {
+    if page <= 0 {
+        return Err(validation_error(
+            "Cannot query with page number lower than 1".to_string(),
+        ));
+    }
+    if records_per_page <= 0 {
+        return Err(validation_error(
+            "Cannot query with records per page lower than 1".to_string(),
+        ));
+    }
+    let rows = select_rows(
+        conn,
+        meta,
+        filters,
+        sorting,
+        deleted_records,
+        Some(records_per_page),
+        Some(records_per_page * (page - 1)),
+        true,
+    )
+    .await?;
+    // the window total rides every row as _total_records; rows project without
+    // it — OrderedObject has no removal API (generated class, frozen), so the
+    // entity row is rebuilt skipping the window key
+    let mut total: i64 = 0;
+    let mut entities = Vec::new();
+    for row in rows {
+        let mut entity = primebrick_core::OrderedObject::new();
+        for (k, v) in row.iter() {
+            if k == "_total_records" {
+                total = match v {
+                    Value::BigInt(i) => i.to_string().parse().unwrap_or(0),
+                    Value::Number(n) => *n as i64,
+                    _ => 0,
+                };
+            } else {
+                entity.insert(k, v.clone());
+            }
+        }
+        entities.push(entity);
+    }
+    Ok((entities, total))
+}
+
+pub async fn execute_exists(
+    conn: &tokio_postgres::Client,
+    meta: &WriteEntityMeta,
+    filters: &[ReadFilter],
+    deleted_records: Option<&str>,
+) -> Result<bool, DalError> {
+    let (sql, vals) =
+        build_read_select(meta, filters, &[], deleted_records, None, None, false, true)?;
+    let refs = param_refs(&vals);
+    let rows = conn.query(&sql, &refs).await.map_err(pg_bare)?;
+    match rows.first() {
+        Some(row) => {
+            let decoded = decode_row(row).map_err(dal_plain)?;
+            Ok(matches!(decoded.get("exists"), Some(Value::Bool(true))))
+        }
+        None => Ok(false),
+    }
 }
