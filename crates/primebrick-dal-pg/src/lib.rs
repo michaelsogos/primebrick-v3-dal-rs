@@ -96,3 +96,4 @@ mod tests {
         assert!(!col("label").nullable);
     }
 }
+pub mod migrations;
