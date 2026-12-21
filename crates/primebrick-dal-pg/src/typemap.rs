@@ -354,7 +354,7 @@ fn parse_vector_text(text: &str) -> Result<Vec<f64>, TypeMapError> {
 /// ISO-8601 instant text in the JS shapes (`…Z` or `…±hh:mm`, optional
 /// fractional seconds) → UTC OffsetDateTime. Hand-parsed fixed positions —
 /// the fabric carries the toISOString shape exactly.
-fn parse_iso_instant(text: &str) -> Result<OffsetDateTime, TypeMapError> {
+pub fn parse_iso_instant(text: &str) -> Result<OffsetDateTime, TypeMapError> {
     if text.len() < 20 || text.as_bytes()[10] != b'T' {
         return err(format!("ISO instant shape unrecognized: {text}"));
     }
