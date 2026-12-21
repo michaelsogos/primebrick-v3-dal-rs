@@ -26,7 +26,12 @@ time = "=0.3.55"
 # ed25519-dalek (pkcs8 for the DER SPKI/PKCS8 fixture encoding) the provenance
 # signature; sha2/base64 the manifest hashing/encoding at the exact core-rs pins.
 tokio = { version = "=1.54.2", features = ["rt", "time"] }
-tokio-postgres = "=0.7.19"
+# RS-W08 admissions — uuid codec + driver features for the write-path execution
+# seam (pre-approved RS-W04 candidates, consumption now real: uuid columns and
+# timestamptz decode/encode live against PG).
+uuid = "=1.29.3"
+bytes = "=1.12.2"
+tokio-postgres = { version = "=0.7.19", features = ["with-uuid-1", "with-time-0_3"] }
 ed25519-dalek = { version = "=3.0.0", features = ["pkcs8"] }
 sha2 = "=0.11.3"
 base64 = "=0.23.1"
