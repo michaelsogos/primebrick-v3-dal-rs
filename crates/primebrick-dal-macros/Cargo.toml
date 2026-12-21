@@ -1,0 +1,13 @@
+[package]
+name = "primebrick-dal-macros"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+description = "Entity authoring proc-macros of the Primebrick fabric — compile-time only, re-exported through primebrick-dal-pg"
+
+[lib]
+proc-macro = true
+
+[dependencies]

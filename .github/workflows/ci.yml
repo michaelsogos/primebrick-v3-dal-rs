@@ -1,0 +1,24 @@
+name: CI
+
+on:
+  push:
+    branches: [develop, main]
+  pull_request:
+
+jobs:
+  chain:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain (pinned exact)
+        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
+
+      - name: Install enforcement tools (pinned exact, prebuilt)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3,cargo-audit@0.23.0
+
+      - name: Chain — fmt/clippy/test/deny/audit/arch-lint
+        run: bash scripts/chain.sh
