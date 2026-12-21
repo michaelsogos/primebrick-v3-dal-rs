@@ -10,4 +10,10 @@ description = "Entity authoring proc-macros of the Primebrick fabric — compile
 [lib]
 proc-macro = true
 
+# RS-W05 admissions (plan §8.3 register — probe-verified candidates, GREEN in
+# temp/rs-entity-macro-probe): the proc-macro triad, exact pins. syn walks the
+# authored struct, quote emits the expansion, proc-macro2 carries the tokens.
 [dependencies]
+syn = { version = "=3.0.10", features = ["full"] }
+quote = "=1.0.47"
+proc-macro2 = "=1.0.107"
