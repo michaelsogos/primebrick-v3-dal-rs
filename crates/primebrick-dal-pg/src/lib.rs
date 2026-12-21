@@ -96,4 +96,5 @@ mod tests {
         assert!(!col("label").nullable);
     }
 }
+pub mod executor;
 pub mod migrations;
