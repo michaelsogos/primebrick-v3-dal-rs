@@ -9,6 +9,7 @@
 extern crate self as primebrick_dal_pg;
 
 pub mod meta;
+pub mod sqlgen;
 pub mod typemap;
 pub mod tzif;
 
