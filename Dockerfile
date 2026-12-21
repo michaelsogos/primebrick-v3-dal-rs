@@ -11,8 +11,13 @@ FROM rust:1.100.1-slim-trixie AS runtime
 WORKDIR /src
 
 # -- dev -- additive layer: enforcement tooling, pinned exact ----------------
+# git is required by cargo-deny/cargo-audit to fetch the RustSec advisory
+# database — the slim base does not ship it (RS-W00 empirical, chain step 4).
 FROM runtime AS dev
-RUN rustup component add rustfmt clippy \
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git ca-certificates \
+ && rm -rf /var/lib/apt/lists/* \
+ && rustup component add rustfmt clippy \
  && cargo install cargo-deny --locked --version 0.22.3 \
  && cargo install cargo-audit --locked --version 0.23.0
 ENV CARGO_TERM_COLOR=always
