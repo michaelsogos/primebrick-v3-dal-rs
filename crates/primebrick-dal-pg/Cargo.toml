@@ -1,0 +1,11 @@
+[package]
+name = "primebrick-dal-pg"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+description = "PostgreSQL data-access layer of the Primebrick fabric — metadata, SQL generation, migrations"
+
+[dependencies]
+primebrick-dal-macros = { path = "../primebrick-dal-macros", version = "=0.1.0" }

@@ -1,0 +1,5 @@
+[toolchain]
+# Exact pin (ecosystem doctrine) — the same version the dev container ships.
+# MSRV floor is 1.89 (async-nats 0.53 / uuid 1.29); the pin is newer by design.
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]

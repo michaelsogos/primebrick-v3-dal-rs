@@ -1,0 +1,30 @@
+# cargo-deny configuration — supply-chain enforcement (exact-pin doctrine).
+# licenses: the Primebrick-accepted set (permissive only, ledgered in the plan).
+[bans]
+multiple-versions = "warn"
+# ORM and registry-magic crates are architecturally banned everywhere in the
+# fabric (D-RS5/D-RS9): nothing may ever pull them into the graph.
+deny = [
+  { name = "sqlx" },
+  { name = "diesel" },
+  { name = "sea-orm" },
+  { name = "inventory" },
+  { name = "linkme" },
+]
+
+[licenses]
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "MPL-2.0",
+]
+
+[advisories]
+# default advisory db — any unpatched vulnerability fails the chain.
