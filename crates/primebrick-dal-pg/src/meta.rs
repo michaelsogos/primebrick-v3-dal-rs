@@ -1,0 +1,125 @@
+//! Entity metadata types — the static projection target of the `#[entity]`
+//! authoring macro. Every facet of the TS decorator vocabulary is carried
+//! here as compile-time data (anti-Python invariant, plan D-RS4): runtime
+//! behaviors land surface-per-surface, but a declaration written today is
+//! never rewritten. All data is `&'static` — the macro emits it as consts,
+//! zero runtime construction cost, zero allocation.
+
+/// Storage/behavioral facts of one persistent column. Field order mirrors
+/// the parity projection vocabulary — the conformance contract of the
+/// entity-authoring-parity surface.
+#[derive(Debug, Clone, Copy)]
+pub struct ColumnMeta {
+    /// SQL column name (snake_case — the Rust field name by default).
+    pub name: &'static str,
+    /// The Rust field name (`propertyKey` equivalent of the TS chain).
+    pub property: &'static str,
+    /// Resolved PostgreSQL type, canonical spelling with modifiers applied
+    /// (`varchar(100)`, `numeric(10,2)` — never the bare base when a length
+    /// or precision is declared).
+    pub pg_type: &'static str,
+    pub nullable: bool,
+    pub key: bool,
+    /// `@Key({ generated })` — `identity` surrogate keys pin int8 storage.
+    pub key_generated: Option<&'static str>,
+    pub unique: bool,
+    /// Audit discriminant (`created_at`/`created_by`/`updated_at`/`updated_by`/`version`)
+    /// — lowercase, exactly as the parity projection normalizes it.
+    pub audit: Option<&'static str>,
+    /// Deletable discriminant (`deleted_at`/`deleted_by`).
+    pub deletable: Option<&'static str>,
+    /// `@Ref(entity)` — display-join target entity name.
+    pub ref_entity: Option<&'static str>,
+    /// SQL default expression (`clock_timestamp()`, `'system'`, `1`, `uuidv7()`).
+    pub default_sql: Option<&'static str>,
+    pub length: Option<u32>,
+    pub precision: Option<u32>,
+    pub scale: Option<u32>,
+    // ── full-vocabulary carry — parsed at authoring time, consumed by the
+    //    surfaces that own each behavior. Never drop a declared facet. ──
+    /// Unified write mode (`once`/`only`) — `None` is the default `full`.
+    /// (`@WriteOnce` was hard-cut in the TS reference; writeMode is the
+    /// surviving form.)
+    pub write_mode: Option<&'static str>,
+    /// `@CloneField` discriminant (`cloned_from`/`cloned_at`/`cloned_by`).
+    pub clone_facet: Option<&'static str>,
+    /// `@SequenceField` declaration — seq-bound plain business text columns.
+    pub sequence: Option<SequenceMeta>,
+    /// `@IanaOf(partner)` — the instant partner property this timezone
+    /// column annotates.
+    pub iana_of: Option<&'static str>,
+    /// `@FieldSecured` — FLE-encrypted column markers.
+    pub field_secured: bool,
+    pub secured_hot: bool,
+    pub personal_data: bool,
+    /// `@Partition` — pg_partman slicing declaration.
+    pub partition: Option<PartitionMeta>,
+    /// `@Retention(duration)` — sweep retention on the same family.
+    pub retention: Option<&'static str>,
+    /// Property-level `@Index` — plain secondary index membership.
+    pub index: Option<IndexMeta>,
+    /// `@Column({ castInJoin })` — join projection cast.
+    pub cast_in_join: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SequenceMeta {
+    pub pattern: &'static str,
+    pub step: u32,
+    pub start: u32,
+    pub tz: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PartitionMeta {
+    pub interval: Option<&'static str>,
+    pub keep_table: bool,
+    pub premake: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct IndexMeta {
+    pub name: Option<&'static str>,
+    pub order: u32,
+    pub using: Option<&'static str>,
+    pub opclass: Option<&'static str>,
+}
+
+/// A `@Calculated` member — a SQL-projected read-only expression, never a
+/// physical column. Carried separately from `columns` exactly like the TS
+/// chain keeps its own `calculated` map.
+#[derive(Debug, Clone, Copy)]
+pub struct CalculatedMeta {
+    pub property: &'static str,
+    pub expr: &'static str,
+    pub sql_name: Option<&'static str>,
+    pub pg_type: Option<&'static str>,
+    pub nullable: bool,
+}
+
+/// Entity-level metadata — the projection of `#[entity(...)]` plus the
+/// merged column set, capability-injected columns first (the parent-first
+/// mixin order of the TS chain: auditable block, then deletable block,
+/// then declared columns in declaration order).
+#[derive(Debug, Clone, Copy)]
+pub struct EntityMeta {
+    pub entity_class: &'static str,
+    pub table: &'static str,
+    pub schema: &'static str,
+    pub auditable: bool,
+    pub deletable: bool,
+    /// `@AuditTrail` — the opt-in audit-log table, orthogonal to audit
+    /// columns (D-RS14).
+    pub audit_trail: bool,
+    pub audit_retention: Option<&'static str>,
+    /// `@PublicEntity` — schema-less public exposure marker.
+    pub public_entity: bool,
+    pub columns: &'static [ColumnMeta],
+    pub calculated: &'static [CalculatedMeta],
+}
+
+/// The contract every authored entity implements — explicit, never
+/// registry magic (D-RS5): services declare their entity list themselves.
+pub trait PrimebrickEntity {
+    const META: EntityMeta;
+}
