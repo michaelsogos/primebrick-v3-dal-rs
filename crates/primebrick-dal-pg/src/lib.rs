@@ -3,6 +3,9 @@
 //! Baseline scaffold RS-W00 — domain lands surface-per-surface against the
 //! conformance harness, never before its spec exists.
 
+pub mod typemap;
+pub mod tzif;
+
 #[cfg(test)]
 mod tests {
     #[test]

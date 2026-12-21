@@ -9,3 +9,12 @@ description = "PostgreSQL data-access layer of the Primebrick fabric — metadat
 
 [dependencies]
 primebrick-dal-macros = { path = "../primebrick-dal-macros", version = "=0.1.0" }
+
+# RS-W04 admissions (plan §8.3 register — candidate pre-approved, per-real-consumption):
+# the typemap shell operates on the closed value model of primebrick-core (Value),
+# constructs the semantic Decimal of primebrick-decimal (numeric plane), and parses
+# PG timestamp wire text into time::OffsetDateTime (instant plane). Exact pins,
+# path edges inside the fabric workspace — transitive pins committed in Cargo.lock.
+primebrick-core = { path = "../../../primebrick-v3-core-rs" }
+primebrick-decimal = { path = "../../../primebrick-decimal-rs" }
+time = "=0.3.55"
