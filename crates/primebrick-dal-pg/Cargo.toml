@@ -18,3 +18,15 @@ primebrick-dal-macros = { path = "../primebrick-dal-macros", version = "=0.1.0" 
 primebrick-core = { path = "../../../primebrick-v3-core-rs" }
 primebrick-decimal = { path = "../../../primebrick-decimal-rs" }
 time = "=0.3.55"
+
+# RS-W07 admissions (plan §8.3 register — candidates pre-approved, per-real-consumption):
+# tokio/tokio-postgres the live-PG seam deferred since RS-W04 ("the admission fires
+# when the live seam arrives" — migration-outcomes IS the live seam: the engine
+# executes real DDL on a real database, byte-outcomes measured server-side);
+# ed25519-dalek (pkcs8 for the DER SPKI/PKCS8 fixture encoding) the provenance
+# signature; sha2/base64 the manifest hashing/encoding at the exact core-rs pins.
+tokio = { version = "=1.54.2", features = ["rt", "time"] }
+tokio-postgres = "=0.7.19"
+ed25519-dalek = { version = "=3.0.0", features = ["pkcs8"] }
+sha2 = "=0.11.3"
+base64 = "=0.23.1"
