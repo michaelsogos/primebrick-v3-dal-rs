@@ -99,3 +99,4 @@ mod tests {
 pub mod entity_events;
 pub mod executor;
 pub mod migrations;
+pub mod schema_domain;
