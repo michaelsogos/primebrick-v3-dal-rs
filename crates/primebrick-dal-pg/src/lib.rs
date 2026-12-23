@@ -8,7 +8,9 @@
 // (unit tests, doctest entities) without a special case.
 extern crate self as primebrick_dal_pg;
 
+pub mod entity_service;
 pub mod meta;
+pub mod query_plane;
 pub mod sqlgen;
 pub mod typemap;
 pub mod tzif;

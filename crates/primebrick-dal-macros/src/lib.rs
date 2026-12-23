@@ -323,6 +323,8 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
             let mut write_mode: Option<String> = None;
             let mut cast_in_join: Option<String> = None;
             let mut ref_entity: Option<String> = None;
+            let mut audit: Option<String> = None;
+            let mut deletable: Option<String> = None;
             let mut not_column = false;
             let mut clone_facet: Option<String> = None;
             let mut sequence: Option<SequenceTuple> = None;
@@ -338,7 +340,7 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
             let mut calculated_sql_name: Option<String> = None;
             let mut calculated_nullable = false;
 
-            const FIELD_ATTRS: [&str; 13] = [
+            const FIELD_ATTRS: [&str; 15] = [
                 "key",
                 "unique",
                 "column",
@@ -352,6 +354,8 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
                 "partition",
                 "retention",
                 "index",
+                "audit_field",
+                "deletable_field",
             ];
             for attr in field
                 .attrs
@@ -392,6 +396,14 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
                 } else if attr.path().is_ident("ref_entity") {
                     if let Ok(lit) = attr.parse_args::<LitStr>() {
                         ref_entity = Some(lit.value());
+                    }
+                } else if attr.path().is_ident("audit_field") {
+                    if let Ok(lit) = attr.parse_args::<LitStr>() {
+                        audit = Some(lit.value());
+                    }
+                } else if attr.path().is_ident("deletable_field") {
+                    if let Ok(lit) = attr.parse_args::<LitStr>() {
+                        deletable = Some(lit.value());
                     }
                 } else if attr.path().is_ident("not_column") {
                     not_column = true;
@@ -570,8 +582,8 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
                 key,
                 key_generated,
                 unique,
-                audit: None,
-                deletable: None,
+                audit,
+                deletable,
                 ref_entity,
                 default_sql,
                 length,
