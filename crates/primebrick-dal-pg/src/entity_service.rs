@@ -1,0 +1,1060 @@
+//! entity_service.rs — the rust port of the dal-pg entity-service composition
+//! layer (RS-W25), measured byte-exact by the entity-list-composition surface.
+//!
+//! Scope discipline mirrors the python port exactly: the golden exercises the
+//! canonical entity family only — pagination coercion, sort resolution +
+//! fail-closed rejection, search scoping + needle construction, filter
+//! translation, deleted_records coercion, the out-of-range probe and response
+//! shaping on live PG. No FLE/secured plane (the fixture carries none —
+//! zero-cost absence), no write ops here (the executor owns them, already
+//! green on its own surfaces).
+//!
+//! Reference mirrored: primebrick-v3-dal-py entity_service.py list path,
+//! itself the byte-faithful port of primebrick-dal-v3 entity-service.ts.
+
+use std::collections::HashSet;
+
+use primebrick_core::{OrderedObject, Value};
+
+use crate::meta::EntityMeta;
+use crate::query_plane::{
+    FilterExpr, TEXTLIKE_PG_TYPES, build_select, fv, group, normalize_pg_type, quote_ident, raw,
+};
+
+pub const PAGE_SIZE_MAX: i64 = 250;
+
+/// operator vocabulary — query/list-filters.ts DEFAULT_VALID_OPS, closed.
+pub const DEFAULT_VALID_OPS: [&str; 16] = [
+    "=",
+    "!=",
+    "<>",
+    "<",
+    "<=",
+    ">",
+    ">=",
+    "ILIKE",
+    "LIKE",
+    "IN",
+    "NOT IN",
+    "BETWEEN",
+    "IS",
+    "IS NOT",
+    "IS NULL",
+    "IS NOT NULL",
+];
+
+const INT_PG: [&str; 9] = [
+    "int2",
+    "int4",
+    "int8",
+    "smallint",
+    "integer",
+    "bigint",
+    "serial",
+    "bigserial",
+    "oid",
+];
+const NUMERIC_PG: [&str; 7] = [
+    "numeric",
+    "decimal",
+    "real",
+    "double precision",
+    "float4",
+    "float8",
+    "money",
+];
+const TEMPORAL_PG: [&str; 5] = ["timestamptz", "timestamp", "date", "time", "timetz"];
+const VALUE_UNCHECKED_OPS: [&str; 6] = ["LIKE", "ILIKE", "IS", "IS NOT", "IS NULL", "IS NOT NULL"];
+
+// ─── typed error vocabulary — js_name + stable code are the wire contract ───
+
+#[derive(Debug)]
+pub struct ServiceError {
+    pub js_name: &'static str,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ServiceError {
+    pub fn validation(message: String) -> Self {
+        ServiceError {
+            js_name: "ValidationError",
+            code: "VALIDATION",
+            message,
+        }
+    }
+    pub fn page_size_exceeded(message: String) -> Self {
+        ServiceError {
+            js_name: "PageSizeExceededError",
+            code: "ERR13",
+            message,
+        }
+    }
+    pub fn page_out_of_range(message: String) -> Self {
+        ServiceError {
+            js_name: "PageOutOfRangeError",
+            code: "PAGE_OUT_OF_RANGE",
+            message,
+        }
+    }
+    pub fn internal(message: String) -> Self {
+        ServiceError {
+            js_name: "Error",
+            code: "INTERNAL",
+            message,
+        }
+    }
+}
+
+pub type ServiceResult<T> = Result<T, ServiceError>;
+
+/// extJsonStringify for the small literal shapes error messages embed —
+/// arrays of strings render `["a", "b"]` exactly like the reference.
+pub fn ext_json_small(value: &Value) -> String {
+    primebrick_core::ext_json_stringify(value, None)
+}
+
+/// entity-service.ts buildIlikeNeedle — byte-faithful port:
+/// `%`→`#%`, `_`→`#_`, `#`→`##` (escape-char literals); `\*`/`\?` become the
+/// SQL wildcards `%`/`_` (the escape hatch — measured: unescaped `*`/`?` are
+/// LITERALS, search/wildcard-star rows=0); a lone `\` stays literal.
+/// Returns (needle, true_chars, has_escaped_wildcard).
+pub fn build_ilike_needle(raw_text: &str) -> (String, usize, bool) {
+    let mut out = String::new();
+    let mut true_chars = 0usize;
+    let mut has_escaped = false;
+    let chars: Vec<char> = raw_text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' {
+            let nxt = chars.get(i + 1);
+            if nxt == Some(&'*') || nxt == Some(&'?') {
+                out.push(if nxt == Some(&'*') { '%' } else { '_' });
+                has_escaped = true;
+                i += 2;
+                continue;
+            }
+            out.push('\\');
+            true_chars += 1;
+            i += 1;
+            continue;
+        }
+        match ch {
+            '%' => out.push_str("#%"),
+            '_' => out.push_str("#_"),
+            '#' => out.push_str("##"),
+            other => out.push(other),
+        }
+        true_chars += 1;
+        i += 1;
+    }
+    (format!("%{out}%"), true_chars, has_escaped)
+}
+
+/// toDto per-value: Instant → ISO wire string; everything else passes.
+pub fn to_dto_value(v: &Value) -> Value {
+    match v {
+        Value::Instant(t) => Value::string(primebrick_core::instant_iso_millis(t)),
+        other => other.clone(),
+    }
+}
+
+/// The fixed-format uuid wire check — 8-4-4-4-12 lowercase-or-uppercase hex
+/// groups dash-joined. Handwritten: a regex crate admission is never worth
+/// twelve characters of arithmetic.
+pub fn is_uuid_wire(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.len() != 5 {
+        return false;
+    }
+    let lens = [8usize, 4, 4, 4, 12];
+    for (part, want) in parts.iter().zip(lens.iter()) {
+        if part.len() != *want || !part.chars().all(|c| c.is_ascii_hexdigit()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn actor_alias(col: &str) -> &'static str {
+    match col {
+        "created_by" => "creator",
+        "updated_by" => "updater",
+        "deleted_by" => "deleter",
+        "cloned_by" => "cloner",
+        other => panic!("actor alias missing for {other}"),
+    }
+}
+
+const SVC_TABLE: &str = "\"public\".\"service_registry\"";
+
+/// The two SQL fragments of the service resolution for one actor column —
+/// the single construction point every consumer shares (display projection,
+/// verdict projections, joined-name search), mirroring svcNameSql/svcMatchSql
+/// in auditable-joins.ts. col_ref is the fully qualified base-column ref.
+pub fn svc_resolution_sql(col_ref: &str) -> (String, String) {
+    let name_sql = format!(
+        "(SELECT sr.\"name\" FROM {SVC_TABLE} sr WHERE {col_ref} LIKE 'system:%' \
+         AND sr.\"code\" = split_part({col_ref}, ':', 2) \
+         ORDER BY (sr.\"status\" = 'online') DESC, sr.\"updated_at\" DESC LIMIT 1)"
+    );
+    let match_sql = format!(
+        "{col_ref} LIKE 'system:%' AND EXISTS(SELECT 1 FROM {SVC_TABLE} sr \
+         WHERE sr.\"code\" = split_part({col_ref}, ':', 2))"
+    );
+    (name_sql, match_sql)
+}
+
+// ─── the composition object ─────────────────────────────────────────────────
+
+/// The composition object — the list surface alone, growing per wave exactly
+/// like the reference. Construction derives the wire sets once: searchable
+/// scope, filterable universe, sortable universe, actor columns — every
+/// query-time decision reads them.
+pub struct EntityService<'a> {
+    pub client: &'a tokio_postgres::Client,
+    pub entity: &'static EntityMeta,
+    pub meta: Value,
+    /// the actor is write-plane state — the list surface never reads it, the
+    /// W26+ growth does; construction contract regardless.
+    #[allow(dead_code)]
+    actor_token: String,
+    /// meta columns not opted out, restricted to physically ILIKE-safe
+    /// (textlike) columns. uuid + every joined-name key are admitted on top
+    /// of the SCOPE at filter time, never inside it.
+    searchable_scope: HashSet<String>,
+    /// meta filterable≠false ∩ physically resolvable; the uid + audit actor
+    /// columns are ALWAYS wire-filterable on top.
+    filterable: HashSet<String>,
+    /// physical columns — the surrogate PK never enters the wire contract
+    /// unless it IS the public uid (key + not unique + not named uuid →
+    /// excluded).
+    sortable: HashSet<String>,
+    /// audit actor display columns — created/updated always; deleter only
+    /// when the column exists.
+    actor_columns: Vec<String>,
+}
+
+/// Audit ACTOR columns (`*_by`) — the lazy-ref contract applies to these
+/// alone (created/updated/deleted-by family).
+fn is_audit_actor(c: &crate::meta::ColumnMeta) -> bool {
+    matches!(c.audit, Some("created_by") | Some("updated_by"))
+        || matches!(c.deletable, Some("deleted_by"))
+}
+
+/// The query-scalar display form the error texts embed — strings render
+/// raw (the reference interpolates the js value verbatim), numbers their
+/// shortest form. Absent renders the empty string — coercion errors always
+/// carry a present value.
+fn display_query_scalar(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::Str(s)) => s.clone(),
+        Some(Value::Number(n)) => {
+            if n.fract() == 0.0 {
+                format!("{}", *n as i64)
+            } else {
+                format!("{n}")
+            }
+        }
+        Some(Value::Bool(b)) => b.to_string(),
+        Some(Value::BigInt(b)) => b.to_string(),
+        _ => String::new(),
+    }
+}
+
+impl<'a> EntityService<'a> {
+    pub fn new(
+        client: &'a tokio_postgres::Client,
+        entity: &'static EntityMeta,
+        meta: Value,
+        actor_token: &str,
+    ) -> EntityService<'a> {
+        let cols: std::collections::HashMap<&str, &crate::meta::ColumnMeta> =
+            entity.columns.iter().map(|c| (c.name, c)).collect();
+        let empty_vec: &[Value] = &[];
+        let meta_cols: &[Value] = meta
+            .as_object()
+            .and_then(|m| m.get("columns"))
+            .and_then(Value::as_array)
+            .unwrap_or(empty_vec);
+        let physical_textlike: HashSet<&str> = entity
+            .columns
+            .iter()
+            .filter(|c| TEXTLIKE_PG_TYPES.contains(&normalize_pg_type(c.pg_type).as_str()))
+            .map(|c| c.name)
+            .collect();
+        let mut searchable_scope = HashSet::new();
+        for mc in meta_cols {
+            let key = mc
+                .as_object()
+                .and_then(|o| o.get("key"))
+                .and_then(Value::as_str);
+            let searchable = mc
+                .as_object()
+                .and_then(|o| o.get("searchable"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if let (Some(k), true) = (key, searchable)
+                && physical_textlike.contains(k)
+            {
+                searchable_scope.insert(k.to_string());
+            }
+        }
+        let mut filterable = HashSet::new();
+        for mc in meta_cols {
+            let key = mc
+                .as_object()
+                .and_then(|o| o.get("key"))
+                .and_then(Value::as_str);
+            let filterable_flag = mc
+                .as_object()
+                .and_then(|o| o.get("filterable"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            if let (Some(k), true) = (key, filterable_flag)
+                && cols.contains_key(k)
+            {
+                filterable.insert(k.to_string());
+            }
+        }
+        // uuid + audit actor columns are always wire-filterable on top.
+        filterable.insert("uuid".to_string());
+        for c in entity.columns {
+            if c.unique || is_audit_actor(c) {
+                filterable.insert(c.name.to_string());
+            }
+        }
+        let mut sortable = HashSet::new();
+        for c in entity.columns {
+            if !(c.key && !c.unique && c.name != "uuid") {
+                sortable.insert(c.name.to_string());
+            }
+        }
+        let mut actor_columns = Vec::new();
+        for c in entity.columns {
+            if is_audit_actor(c) {
+                actor_columns.push(c.name.to_string());
+            }
+        }
+        EntityService {
+            client,
+            entity,
+            meta,
+            actor_token: actor_token.to_string(),
+            searchable_scope,
+            filterable,
+            sortable,
+            actor_columns,
+        }
+    }
+
+    // ── coercions — entity-service.ts byte-faithful ─────────────────────────
+
+    /// JS Number(v) coercion semantics: "2" → 2, "2.5" non-integer rejection,
+    /// bools rejected, absent/empty → fallback. Positive integers only.
+    fn coerce_positive_int(v: Option<&Value>, name: &str, fallback: i64) -> ServiceResult<i64> {
+        let raw = match v {
+            None => return Ok(fallback),
+            Some(Value::Null) => return Ok(fallback),
+            Some(Value::Str(s)) if s.is_empty() => return Ok(fallback),
+            Some(other) => other,
+        };
+        let n: Option<i64> = match raw {
+            Value::Bool(_) => None,
+            Value::Number(f) => {
+                if f.fract() == 0.0 {
+                    Some(*f as i64)
+                } else {
+                    None
+                }
+            }
+            Value::BigInt(b) => i64::try_from(b).ok(),
+            Value::Str(s) => {
+                // JS Number(v): integer strings AND float strings parse;
+                // non-integer floats reject on the is_integer check.
+                if let Ok(i) = s.trim().parse::<i64>() {
+                    Some(i)
+                } else if let Ok(f) = s.trim().parse::<f64>() {
+                    if f.fract() == 0.0 {
+                        Some(f as i64)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        match n {
+            Some(i) if i >= 1 => Ok(i),
+            _ => Err(ServiceError::validation(format!(
+                "Invalid {name} \"{}\" — must be a positive integer",
+                display_query_scalar(v)
+            ))),
+        }
+    }
+
+    fn coerce_page_size(v: Option<&Value>, name: &str, fallback: i64) -> ServiceResult<i64> {
+        let n = Self::coerce_positive_int(v, name, fallback)?;
+        if n > PAGE_SIZE_MAX {
+            return Err(ServiceError::page_size_exceeded(format!(
+                "Invalid {name} \"{}\" — maximum is {PAGE_SIZE_MAX}",
+                display_query_scalar(v)
+            )));
+        }
+        Ok(n)
+    }
+
+    fn coerce_deleted_records(v: Option<&Value>) -> ServiceResult<String> {
+        match v {
+            None => Ok("EXCLUDED".to_string()),
+            Some(Value::Null) => Ok("EXCLUDED".to_string()),
+            Some(Value::Str(s)) if s.is_empty() => Ok("EXCLUDED".to_string()),
+            Some(other) => {
+                let raw = match other {
+                    Value::Str(s) => s.clone(),
+                    other => display_query_scalar(Some(other)),
+                };
+                let upper = raw.to_uppercase();
+                match upper.as_str() {
+                    "EXCLUDED" | "INCLUDED" | "ONLY" => Ok(upper),
+                    _ => Err(ServiceError::validation(format!(
+                        "Invalid deleted_records \"{raw}\" — must be one of: EXCLUDED, INCLUDED, ONLY"
+                    ))),
+                }
+            }
+        }
+    }
+
+    fn assert_sortable_key(&self, sort_key: &str) -> ServiceResult<()> {
+        if !self.sortable.contains(sort_key) {
+            let mut sorted: Vec<&String> = self.sortable.iter().collect();
+            sorted.sort();
+            return Err(ServiceError::validation(format!(
+                "Invalid sort_key \"{sort_key}\" for {} — must be one of: {}",
+                self.entity.entity_class,
+                sorted
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    fn pg_type_of(&self, key: &str) -> Option<String> {
+        self.entity
+            .columns
+            .iter()
+            .find(|c| c.name == key)
+            .map(|c| c.pg_type.to_string())
+    }
+}
+
+// ─── filter translation — query/list-filters.ts byte-faithful ───────────────
+
+impl<'a> EntityService<'a> {
+    /// typed-value validation — cheap string checks at translate time, never
+    /// a PG cast error surfacing as a 500.
+    fn assert_filter_value_type(
+        &self,
+        field_key: &str,
+        value: &Value,
+        pg_type: &str,
+    ) -> ServiceResult<()> {
+        let elements: Vec<&Value> = match value {
+            Value::Array(items) => items.iter().collect(),
+            other => vec![other],
+        };
+        let norm = normalize_pg_type(pg_type);
+        for el in elements {
+            if el.is_null() {
+                continue;
+            }
+            let s = match el {
+                Value::Str(txt) => txt.trim().to_string(),
+                Value::Number(n) => format!("{n}"),
+                Value::Bool(b) => b.to_string(),
+                Value::BigInt(b) => b.to_string(),
+                _ => String::new(),
+            };
+            let (ok, expected) = if INT_PG.contains(&norm.as_str()) {
+                let ok = match el {
+                    Value::Number(n) => n.fract() == 0.0,
+                    Value::BigInt(_) => true,
+                    Value::Str(txt) => {
+                        let t = txt.trim();
+                        !t.is_empty()
+                            && t.chars().enumerate().all(|(i, c)| {
+                                c.is_ascii_digit() || (i == 0 && (c == '+' || c == '-'))
+                            })
+                    }
+                    _ => false,
+                };
+                (ok, "integer")
+            } else if NUMERIC_PG.contains(&norm.as_str()) {
+                let ok = match el {
+                    Value::Number(_) | Value::BigInt(_) | Value::Decimal(_) => true,
+                    Value::Str(txt) => {
+                        !txt.trim().is_empty()
+                            && txt
+                                .trim()
+                                .parse::<f64>()
+                                .map(|f| !f.is_nan())
+                                .unwrap_or(false)
+                    }
+                    _ => false,
+                };
+                (ok, "number")
+            } else if norm == "bool" || norm == "boolean" {
+                let ok = matches!(el, Value::Bool(_)) || s == "true" || s == "false";
+                (ok, "boolean")
+            } else if TEMPORAL_PG.contains(&norm.as_str()) {
+                // Date.parse semantics approximation: ISO-ish strings parse.
+                let bytes = s.as_bytes();
+                let ok = s.len() >= 10
+                    && bytes[0].is_ascii_digit()
+                    && bytes[1].is_ascii_digit()
+                    && bytes[2].is_ascii_digit()
+                    && bytes[3].is_ascii_digit()
+                    && bytes[4] == b'-'
+                    && bytes[5].is_ascii_digit()
+                    && bytes[6].is_ascii_digit()
+                    && bytes[7] == b'-'
+                    && bytes[8].is_ascii_digit()
+                    && bytes[9].is_ascii_digit();
+                (ok, "date/time")
+            } else if norm == "uuid" {
+                (is_uuid_wire(&s), "uuid")
+            } else {
+                continue;
+            };
+            if !ok {
+                return Err(ServiceError::validation(format!(
+                    "Invalid filter value {} for \"{field_key}\" — expected {expected}",
+                    ext_json_small(el)
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// translateFilterConditions — fail-closed field/op validation, null-test
+    /// normalization, LIKE wrapping, typed-value validation; group semantics:
+    /// single condition → AND-group; multiple → inner connector-group wrapped
+    /// in an AND group (the wire result is identical — one grouped bundle).
+    fn translate_filters(
+        &self,
+        conditions: &[Value],
+        connector: &str,
+    ) -> ServiceResult<Option<Vec<FilterExpr>>> {
+        let mut exprs = Vec::new();
+        for cond in conditions {
+            let obj = cond.as_object();
+            let op = obj
+                .and_then(|o| o.get("op"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let field_key = obj
+                .and_then(|o| o.get("field"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if !DEFAULT_VALID_OPS.contains(&op) {
+                return Err(ServiceError::validation(format!(
+                    "Invalid filter op \"{op}\" — allowed: {}",
+                    DEFAULT_VALID_OPS.join(", ")
+                )));
+            }
+            let mut allowed = self.filterable.clone();
+            allowed.insert("uuid".to_string());
+            if !allowed.contains(field_key) {
+                let mut sorted: Vec<&String> = allowed.iter().collect();
+                sorted.sort();
+                return Err(ServiceError::validation(format!(
+                    "Invalid filter field \"{field_key}\" — allowed: {}",
+                    sorted
+                        .iter()
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )));
+            }
+            let mut value = obj
+                .and_then(|o| o.get("value"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            let mut eff_op = op.to_string();
+            if op == "IS NULL" {
+                eff_op = "IS".to_string();
+                value = Value::Null;
+            } else if op == "IS NOT NULL" {
+                eff_op = "IS NOT".to_string();
+                value = Value::Null;
+            }
+            if (op == "ILIKE" || op == "LIKE")
+                && let Value::Str(txt) = &value
+                && !txt.contains('%')
+            {
+                value = Value::string(format!("%{txt}%"));
+            }
+            if op == "BETWEEN" {
+                let is_pair_list = matches!(&value, Value::Array(_));
+                if let Value::Object(map) = &value {
+                    if map.get("start").is_some() && map.get("end").is_some() {
+                        let start = map.get("start").cloned().unwrap_or(Value::Null);
+                        let end = map.get("end").cloned().unwrap_or(Value::Null);
+                        if start.is_null() || end.is_null() {
+                            return Err(ServiceError::validation(format!(
+                                "BETWEEN on \"{field_key}\" needs both start and end"
+                            )));
+                        }
+                        value = Value::Array(vec![start, end]);
+                    } else if !is_pair_list {
+                        return Err(ServiceError::validation(format!(
+                            "BETWEEN on \"{field_key}\" needs {{start,end}} or [start,end]"
+                        )));
+                    }
+                } else if !is_pair_list {
+                    return Err(ServiceError::validation(format!(
+                        "BETWEEN on \"{field_key}\" needs {{start,end}} or [start,end]"
+                    )));
+                }
+            }
+            if !VALUE_UNCHECKED_OPS.contains(&op)
+                && let Some(pg) = self.pg_type_of(field_key)
+            {
+                self.assert_filter_value_type(field_key, &value, &pg)?;
+            }
+            exprs.push(fv(field_key, &eff_op, value, connector));
+        }
+        if exprs.is_empty() {
+            return Ok(None);
+        }
+        if exprs.len() == 1 {
+            return Ok(Some(vec![group(exprs, "AND")]));
+        }
+        Ok(Some(vec![group(vec![group(exprs, connector)], "AND")]))
+    }
+
+    // ── search — entity-service.ts buildListFilters search branch ──────────
+
+    fn build_search_filter(&self, q: &Value) -> ServiceResult<Option<FilterExpr>> {
+        let search_raw = q.as_object().and_then(|o| o.get("search"));
+        let search_text = match search_raw {
+            Some(Value::Str(s)) if !s.trim().is_empty() => s.trim().to_string(),
+            Some(Value::Number(n)) => format!("{n}"),
+            _ => return Ok(None),
+        };
+        let (needle, true_chars, has_escaped) = build_ilike_needle(&search_text);
+
+        let search_in = q.as_object().and_then(|o| o.get("search_in"));
+        let mut fields: Vec<String> = Vec::new();
+        match search_in {
+            None => {
+                for f in &self.searchable_scope {
+                    fields.push(f.clone());
+                }
+            }
+            Some(Value::Array(items)) => {
+                for it in items {
+                    if let Some(s) = it.as_str() {
+                        fields.push(s.to_string());
+                    }
+                }
+            }
+            Some(Value::Str(s)) => fields.push(s.clone()),
+            _ => {}
+        }
+        // csv flattening — "a,b" splits into two scopes.
+        let mut flat = Vec::new();
+        for f in &fields {
+            for part in f.split(',') {
+                flat.push(part.to_string());
+            }
+        }
+        let fields = flat;
+
+        let mut allowed = self.searchable_scope.clone();
+        allowed.insert("uuid".to_string());
+        for ac in &self.actor_columns {
+            allowed.insert(ac.clone());
+        }
+        let rejected: Vec<String> = fields
+            .iter()
+            .filter(|f| !allowed.contains(*f))
+            .cloned()
+            .collect();
+        if !rejected.is_empty() {
+            let mut sorted: Vec<&String> = allowed.iter().collect();
+            sorted.sort();
+            return Err(ServiceError::validation(format!(
+                "Invalid search_in {} for {} — must be one of: {}",
+                ext_json_small(&Value::Array(
+                    rejected.iter().map(|r| Value::string(r.clone())).collect()
+                )),
+                self.entity.entity_class,
+                sorted
+                    .iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        if fields.is_empty() {
+            return Err(ServiceError::validation(format!(
+                "Entity {} exposes no searchable fields — `search` cannot be evaluated",
+                self.entity.entity_class
+            )));
+        }
+        let can_search = true_chars >= 3 || (has_escaped && true_chars >= 1);
+        if !can_search {
+            return Ok(Some(group(vec![raw("1", "=", "0")], "AND")));
+        }
+        let looks_like_uuid = is_uuid_wire(&search_text);
+        let base_ref = self.entity_qualified();
+        let mut ors = Vec::new();
+        for f in &fields {
+            if !allowed.contains(f) {
+                continue;
+            }
+            if f == "uuid" {
+                if looks_like_uuid {
+                    ors.push(fv("uuid", "=", Value::string(&search_text), "OR"));
+                } else {
+                    ors.push(fv("uuid", "ILIKE", Value::string(&needle), "OR"));
+                }
+                continue;
+            }
+            if self.actor_columns.contains(f) {
+                // joined-name search: the display expression COALESCE'd onto
+                // the raw column text — same fallback as the *_name projection.
+                let alias = actor_alias(f);
+                let col_ref = format!("{base_ref}.{}", quote_ident(f));
+                let (svc_name_sql, _m) = svc_resolution_sql(&col_ref);
+                let display_sql = format!(
+                    "COALESCE({}.\"display_name\", {svc_name_sql})",
+                    quote_ident(alias)
+                );
+                ors.push(FilterExpr::Expr {
+                    left_sql: format!("COALESCE({display_sql}, {col_ref}::text)"),
+                    op: "ILIKE".to_string(),
+                    right_sql: "%s ESCAPE '#'".to_string(),
+                    right_params: vec![Value::string(&needle)],
+                });
+                continue;
+            }
+            ors.push(fv(f, "ILIKE", Value::string(&needle), "OR"));
+        }
+        if !ors.is_empty() {
+            return Ok(Some(group(ors, "OR")));
+        }
+        Ok(None)
+    }
+
+    fn entity_qualified(&self) -> String {
+        format!(
+            "{}.{}",
+            quote_ident(self.entity.schema),
+            quote_ident(self.entity.table)
+        )
+    }
+}
+
+/// the invariant composition inputs of one list execution — everything
+/// build_select needs except limit/offset, grouped so the page run and the
+/// out-of-range probe share one shape.
+struct ListShape {
+    base_ref: String,
+    projections: Vec<String>,
+    joins: Vec<(String, String, String)>,
+    filters: Vec<FilterExpr>,
+    deleted_mode: String,
+    has_deleted_at: bool,
+    sorting: Vec<(String, String)>,
+}
+
+// ─── shape: projections + joins for the actor display columns ───────────────
+
+impl<'a> EntityService<'a> {
+    /// SELECT projections in contract order: physical columns minus the
+    /// surrogate PK in declaration order, then per actor column the display
+    /// COALESCE + the two verdict projections — join order created → updated
+    /// → deleted, mirroring buildAuditableJoinsSelective emission.
+    fn list_shape(&self) -> (Vec<String>, Vec<(String, String, String)>) {
+        let base_ref = self.entity_qualified();
+        let mut projections = Vec::new();
+        for c in self.entity.columns {
+            if c.key && !c.unique && c.name != "uuid" {
+                continue; // surrogate id — join plumbing, never wire
+            }
+            projections.push(format!("{base_ref}.{}", quote_ident(c.name)));
+        }
+        let mut joins = Vec::new();
+        for col in &self.actor_columns {
+            let alias = actor_alias(col);
+            let col_ref = format!("{base_ref}.{}", quote_ident(col));
+            // user join — text equality both ways: a non-uuid actor never
+            // matches, never errors (auditable-joins.ts castRightTo/LeftTo
+            // text). The service resolution is NOT a join anymore — scalar
+            // subqueries inside the projections, fanout impossible by
+            // construction.
+            joins.push((
+                "\"public\".\"user_profiles\"".to_string(),
+                alias.to_string(),
+                format!(
+                    "{col_ref}::text = {}.{}::text",
+                    quote_ident(alias),
+                    quote_ident("uuid")
+                ),
+            ));
+        }
+        // display + verdict projections per actor column — the user join
+        // carries all three, mirroring the reference emission.
+        for col in &self.actor_columns {
+            let alias = actor_alias(col);
+            let col_ref = format!("{base_ref}.{}", quote_ident(col));
+            let (svc_name_sql, svc_match_sql) = svc_resolution_sql(&col_ref);
+            let display_sql = format!(
+                "COALESCE({}.\"display_name\", {svc_name_sql})",
+                quote_ident(alias)
+            );
+            projections.push(format!(
+                "COALESCE({display_sql}, {col_ref}::text) AS {}",
+                quote_ident(&format!("{col}_name"))
+            ));
+            projections.push(format!(
+                "CASE WHEN {}.\"uuid\" IS NOT NULL THEN 'user_profile' \
+                 WHEN {svc_match_sql} THEN 'service_registry' END AS {}",
+                quote_ident(alias),
+                quote_ident(&format!("{col}_ref_entity"))
+            ));
+            projections.push(format!(
+                "CASE WHEN {}.\"uuid\" IS NOT NULL THEN {col_ref} \
+                 WHEN {svc_match_sql} THEN split_part({col_ref}, ':', 2) END AS {}",
+                quote_ident(alias),
+                quote_ident(&format!("{col}_ref_key"))
+            ));
+        }
+        (projections, joins)
+    }
+
+    // ── the list operation — entity-service.ts byte-faithful ───────────────
+
+    pub async fn list(&self, q: &Value) -> ServiceResult<Value> {
+        let page = Self::coerce_positive_int(q.as_object().and_then(|o| o.get("page")), "page", 1)?;
+        let page_size = Self::coerce_page_size(
+            q.as_object().and_then(|o| o.get("page_size")),
+            "page_size",
+            25,
+        )?;
+        let table_cfg = self
+            .meta
+            .as_object()
+            .and_then(|m| m.get("table"))
+            .and_then(Value::as_object);
+        let default_sort = table_cfg
+            .and_then(|t| t.get("default_sort"))
+            .and_then(Value::as_object);
+        // js-or semantics: empty strings are falsy and fall through the chain.
+        let truthy_str = |v: Option<&Value>| match v.and_then(Value::as_str) {
+            Some(s) if !s.is_empty() => Some(s.to_string()),
+            _ => None,
+        };
+        let sort_key = truthy_str(q.as_object().and_then(|o| o.get("sort_key")))
+            .or_else(|| truthy_str(default_sort.and_then(|d| d.get("key"))))
+            .unwrap_or_else(|| "updated_at".to_string());
+        let sort_dir_raw = truthy_str(q.as_object().and_then(|o| o.get("sort_dir")))
+            .or_else(|| truthy_str(default_sort.and_then(|d| d.get("dir"))))
+            .unwrap_or_else(|| "desc".to_string());
+        let sort_dir = if sort_dir_raw.to_uppercase() == "ASC" {
+            "ASC"
+        } else {
+            "DESC"
+        };
+        self.assert_sortable_key(&sort_key)?;
+
+        let mut filters: Vec<FilterExpr> = Vec::new();
+        if let Some(search_filter) = self.build_search_filter(q)? {
+            filters.push(search_filter);
+        }
+        if let Some(Value::Array(conds)) = q.as_object().and_then(|o| o.get("filters"))
+            && !conds.is_empty()
+        {
+            let connector = q
+                .as_object()
+                .and_then(|o| o.get("connector"))
+                .and_then(Value::as_str)
+                .unwrap_or("AND");
+            if let Some(translated) = self.translate_filters(conds, connector)? {
+                filters.extend(translated);
+            }
+        }
+
+        let deleted_mode =
+            Self::coerce_deleted_records(q.as_object().and_then(|o| o.get("deleted_records")))?;
+        let (projections, joins) = self.list_shape();
+        let base_ref = self.entity_qualified();
+
+        // sorting — joined-name keys order on the projected *_name alias (the
+        // surface the FE shows), never the raw actor token.
+        let sorting: Vec<(String, String)> = if self.actor_columns.contains(&sort_key) {
+            vec![(
+                quote_ident(&format!("{sort_key}_name")),
+                sort_dir.to_string(),
+            )]
+        } else {
+            vec![(
+                format!("{base_ref}.{}", quote_ident(&sort_key)),
+                sort_dir.to_string(),
+            )]
+        };
+
+        let has_deleted_at = self
+            .entity
+            .columns
+            .iter()
+            .any(|c| matches!(c.deletable, Some("deleted_at")));
+
+        let pg_type_of = |key: &str| self.pg_type_of(key);
+
+        // one composed-and-executed page — build_select re-renders per call
+        // exactly like the reference closure (cheap, deterministic); only
+        // limit/offset vary between the page run and the probe.
+        async fn run_page(
+            svc: &EntityService<'_>,
+            shape: &ListShape,
+            pg_type_of: &dyn Fn(&str) -> Option<String>,
+            p: i64,
+            ps: i64,
+        ) -> ServiceResult<Vec<Value>> {
+            let (sql, params) = build_select(
+                &shape.base_ref,
+                &shape.projections,
+                &shape.joins,
+                &shape.filters,
+                &shape.deleted_mode,
+                shape.has_deleted_at,
+                &shape.sorting,
+                Some(ps),
+                ps * (p - 1),
+                true,
+                pg_type_of,
+            )
+            .map_err(ServiceError::internal)?;
+            svc.run_select(&sql, &params).await
+        }
+
+        let shape = ListShape {
+            base_ref,
+            projections,
+            joins,
+            filters,
+            deleted_mode,
+            has_deleted_at,
+            sorting,
+        };
+        let rows = run_page(self, &shape, &pg_type_of, page, page_size).await?;
+        let mut total: i64 = 0;
+        if !rows.is_empty() {
+            total = match rows[0].as_object().and_then(|o| o.get("_total_records")) {
+                Some(Value::BigInt(b)) => i64::try_from(b).unwrap_or(0),
+                Some(Value::Number(n)) => *n as i64,
+                _ => 0,
+            };
+        } else if page > 1 {
+            // empty non-first page: legitimate empty filter OR out-of-range —
+            // the window count cannot distinguish; one page-1 probe resolves.
+            let probe = run_page(self, &shape, &pg_type_of, 1, 1).await?;
+            let probe_total: i64 = if probe.is_empty() {
+                0
+            } else {
+                match probe[0].as_object().and_then(|o| o.get("_total_records")) {
+                    Some(Value::BigInt(b)) => i64::try_from(b).unwrap_or(0),
+                    Some(Value::Number(n)) => *n as i64,
+                    _ => 0,
+                }
+            };
+            if probe_total > 0 {
+                total = probe_total;
+                let last_page = if total == 0 {
+                    1
+                } else {
+                    (total + page_size - 1) / page_size
+                };
+                return Err(ServiceError::page_out_of_range(format!(
+                    "Invalid page {page} — {total} record(s) fit {last_page} page(s)"
+                )));
+            }
+        }
+
+        let mut out_rows = Vec::new();
+        for row in rows {
+            if let Value::Object(obj) = row {
+                let mut shaped = OrderedObject::new();
+                for (k, v) in obj.iter() {
+                    if k == "_total_records" {
+                        continue;
+                    }
+                    shaped.insert(k, to_dto_value(v));
+                }
+                out_rows.push(Value::Object(shaped));
+            }
+        }
+        let mut out = OrderedObject::new();
+        out.insert("rows", Value::Array(out_rows));
+        out.insert("page", Value::Number(page as f64));
+        out.insert("page_size", Value::Number(page_size as f64));
+        out.insert("total", Value::bigint(total));
+        Ok(Value::Object(out))
+    }
+
+    /// Execute one composed SELECT — params bind type-exact per target column
+    /// (the tokio-postgres strictness; the psycopg type-unknown adaptation is
+    /// reproduced by per-column typed binding, semantics identical).
+    async fn run_select(
+        &self,
+        sql: &str,
+        params: &[(Value, Option<String>)],
+    ) -> ServiceResult<Vec<Value>> {
+        let mut bound: Vec<Box<dyn tokio_postgres::types::ToSql + Sync>> = Vec::new();
+        for (value, pg_type) in params {
+            let typed = crate::executor::bind_typed(value, pg_type.as_deref().unwrap_or("text"))
+                .map_err(ServiceError::internal)?;
+            bound.push(typed);
+        }
+        let refs: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
+            bound.iter().map(|b| b.as_ref() as _).collect();
+        let rows = self
+            .client
+            .query(sql, &refs)
+            .await
+            .map_err(|e| ServiceError::internal(format!("query failed: {e}")))?;
+        let mut out = Vec::new();
+        for row in &rows {
+            let decoded = crate::executor::decode_row(row).map_err(ServiceError::internal)?;
+            out.push(Value::Object(decoded));
+        }
+        Ok(out)
+    }
+}
+
+/// make_entity_service — the composition factory mirror. entity + meta are
+/// mandatory construction facts — without them the search scope and sortable
+/// universe cannot derive.
+pub fn make_entity_service<'a>(
+    client: &'a tokio_postgres::Client,
+    entity: &'static EntityMeta,
+    meta: Value,
+    actor_token: &str,
+) -> ServiceResult<EntityService<'a>> {
+    if meta.as_object().is_none() {
+        return Err(ServiceError::validation(format!(
+            "make_entity_service requires `meta` for {} — without it, the search scope cannot be derived.",
+            entity.entity_class
+        )));
+    }
+    Ok(EntityService::new(client, entity, meta, actor_token))
+}
