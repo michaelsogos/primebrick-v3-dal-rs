@@ -83,6 +83,27 @@ fn merge_error(cls: &str, message: String) -> DalError {
 
 /// `varchar(200)` → `varchar` — the parenthesized-length strip both
 /// reference vocabularies apply before membership tests.
+/// Semantic defaultSql pins the decorators inject (entity-decorators.ts
+/// semantic-default block, dal-py entity.py effective_default_sql): explicit
+/// default_sql wins; otherwise created/updated _at derive clock_timestamp(),
+/// created/updated _by derive 'system', version derives 1, and uuid
+/// key/unique columns derive uuidv7().
+fn effective_default_sql(phys: &ColumnMeta) -> Option<&'static str> {
+    if let Some(d) = phys.default_sql {
+        return Some(d);
+    }
+    match phys.audit {
+        Some("created_at") | Some("updated_at") => return Some("clock_timestamp()"),
+        Some("created_by") | Some("updated_by") => return Some("'system'"),
+        Some("version") => return Some("1"),
+        _ => {}
+    }
+    if phys.pg_type == "uuid" && (phys.key || phys.unique) {
+        return Some("uuidv7()");
+    }
+    None
+}
+
 fn normalize_pg_type(pg_type: &str) -> String {
     let without_parens = match pg_type.find('(') {
         Some(idx) => &pg_type[..idx],
@@ -313,7 +334,7 @@ pub fn with_column_constraints(meta: &Value, entity: &EntityMeta) -> Result<Valu
             .unwrap_or("")
             .to_string();
         col.insert("nullable", Value::Bool(phys.nullable));
-        let default_sql = phys.default_sql;
+        let default_sql = effective_default_sql(phys);
         if col.get("default").is_none()
             && let Some(dv) = constant_default_value(default_sql, phys.pg_type)
         {
@@ -359,6 +380,23 @@ pub fn with_column_constraints(meta: &Value, entity: &EntityMeta) -> Result<Valu
                     Value::object([("entity".to_string(), Value::string(ref_entity))]),
                 );
             }
+        }
+        // @FieldSecured — served secured/hot/personal_data are class facts:
+        // derived here, never authorable (dal-py meta_merge.py L186-195).
+        if phys.field_secured {
+            col.insert("secured", Value::Bool(true));
+            col.insert("hot", Value::Bool(phys.secured_hot));
+            if phys.personal_data {
+                col.insert("personal_data", Value::Bool(true));
+            }
+        }
+        // writeMode lifecycle — served write_once/write_only derive from the
+        // class fact, never authored (TS column-constraints.ts L235-236).
+        if phys.write_mode == Some("once") {
+            col.insert("write_once", Value::Bool(true));
+        }
+        if phys.write_mode == Some("only") {
+            col.insert("write_only", Value::Bool(true));
         }
     };
 
@@ -459,8 +497,49 @@ pub fn with_column_constraints(meta: &Value, entity: &EntityMeta) -> Result<Valu
                 // anti-restatement + flag defaulting — type-aware derived defaults
                 let phys_norm = normalize_pg_type(phys.pg_type);
                 let col_type = str_of(src.get("type")).map(str::to_string);
-                let flag_default_for =
-                    |f: &str| default_query_flag(f, &key, col_type.as_deref(), Some(&phys_norm));
+                // FLE class facts are derived, never authored — hand-authoring
+                // them is drift (dal-py meta_merge.py piece 3.5).
+                if src.get("secured").is_some()
+                    || src.get("hot").is_some()
+                    || src.get("personal_data").is_some()
+                    || src.get("ownership_edge").is_some()
+                {
+                    return Err(merge_error(
+                        cls,
+                        format!(
+                            "column \"{key}\" authors the secured class fact — secured/hot/personal_data/ownership_edge derive from the @FieldSecured/@OwnershipEdge declarations, never from authored meta"
+                        ),
+                    ));
+                }
+                // FLE query-power enforcement: a COLD secured column is
+                // ciphertext at rest — no index, no ILIKE, no ORDER BY can
+                // ever exist for it. Flags are forced OFF by derivation;
+                // authoring any truthy is a construction contradiction.
+                let cold_secured = phys.field_secured && !phys.secured_hot;
+                if cold_secured {
+                    let contradicted: Vec<&&str> = QUERY_FLAGS
+                        .iter()
+                        .filter(|f| bool_of(src.get(f)) == Some(true))
+                        .collect();
+                    if !contradicted.is_empty() {
+                        let rendered: Vec<String> =
+                            contradicted.iter().map(|f| format!("{f}:true")).collect();
+                        return Err(merge_error(
+                            cls,
+                            format!(
+                                "column \"{key}\" authors {} on a cold secured column — ciphertext carries no query power; either drop the flag{} or declare @FieldSecured({{ hot: true }}) (RAM query index)",
+                                rendered.join(", "),
+                                if contradicted.len() == 1 { "" } else { "s" },
+                            ),
+                        ));
+                    }
+                }
+                let flag_default_for = |f: &str| {
+                    if cold_secured {
+                        return false;
+                    }
+                    default_query_flag(f, &key, col_type.as_deref(), Some(&phys_norm))
+                };
                 let restated_flags: Vec<&&str> = QUERY_FLAGS
                     .iter()
                     .filter(|f| {
@@ -561,25 +640,50 @@ pub fn with_column_constraints(meta: &Value, entity: &EntityMeta) -> Result<Valu
         col.insert("label_key", Value::string(label_key));
         col.insert("type", Value::string(col_type));
         col.insert("order", Value::Number(order as f64));
-        // the reference object literal carries these keys present-with-undefined
-        // (wire-stripped) — the port inserts only the surviving values, at the
-        // same relative positions (order-equivalent by construction):
-        if is_uid {
-            col.insert("sticky", Value::Bool(true));
-        }
+        // the reference object literal carries these keys present-with-None —
+        // wire null, never absent (dal-py meta_merge.py derived literal; the
+        // golden bytes are the contract: `"sticky":null` et al. are served).
+        col.insert(
+            "sticky",
+            if is_uid {
+                Value::Bool(true)
+            } else {
+                Value::Null
+            },
+        );
         col.insert("default_visible", Value::Bool(false));
-        if audited_field {
-            col.insert("audited", Value::Bool(true));
-        }
-        if !default_query_flag("searchable", &key, Some(col_type), Some(phys.pg_type)) {
-            col.insert("searchable", Value::Bool(false));
-        }
-        if !default_query_flag("sortable", &key, Some(col_type), None) {
-            col.insert("sortable", Value::Bool(false));
-        }
-        if is_audit_actor(phys) {
-            col.insert("options_source", Value::string("audit.actors"));
-        }
+        col.insert(
+            "audited",
+            if audited_field {
+                Value::Bool(true)
+            } else {
+                Value::Null
+            },
+        );
+        col.insert(
+            "searchable",
+            if default_query_flag("searchable", &key, Some(col_type), Some(phys.pg_type)) {
+                Value::Null
+            } else {
+                Value::Bool(false)
+            },
+        );
+        col.insert(
+            "sortable",
+            if default_query_flag("sortable", &key, Some(col_type), None) {
+                Value::Null
+            } else {
+                Value::Bool(false)
+            },
+        );
+        col.insert(
+            "options_source",
+            if is_audit_actor(phys) {
+                Value::string("audit.actors")
+            } else {
+                Value::Null
+            },
+        );
         if let Some(ref_entity) = phys.ref_entity {
             col.insert(
                 "ref",
