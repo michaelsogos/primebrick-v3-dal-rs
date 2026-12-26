@@ -107,3 +107,4 @@ pub mod meta_merge;
 pub mod migrations;
 pub mod schema_diff;
 pub mod schema_domain;
+pub mod sequence_runtime;
