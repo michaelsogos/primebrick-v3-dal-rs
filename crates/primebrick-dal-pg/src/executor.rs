@@ -83,6 +83,9 @@ pub struct WriteColumn {
     pub role: Option<&'static str>,
     pub unique: bool,
     pub key: bool,
+    /// writeMode fact from authoring (`once` freeze / `only` never-read) —
+    /// enforcement lives in this executor, the fact only travels here.
+    pub write_mode: Option<&'static str>,
 }
 
 #[derive(Debug)]
@@ -195,6 +198,7 @@ pub fn write_meta_from_entity(meta: &EntityMeta) -> WriteEntityMeta {
             role,
             unique: c.unique,
             key: c.key,
+            write_mode: c.write_mode,
         });
     }
     // domain input excludes the entity handles — id/uuid are server-managed
@@ -310,6 +314,28 @@ pub fn calculate_delta_with_forced(
         }
     }
     delta
+}
+
+/// Mirror of repository.ts applyWriteOnlyAuditDelta (arch-object-storage
+/// lane, ratified): the change is evidence — the write-only key stays in the
+/// delta as bare fact-of-change, but the VALUES never persist at-rest, not
+/// even ciphertext: no legitimate reader will ever exist for a never-readable
+/// column, so preserving any representation is pure risk surface. Keys the
+/// RETURNING exclusion kept out of the row-derived delta are re-added as
+/// bare facts when the write actually touched them.
+pub fn apply_write_only_audit_delta(
+    meta: &WriteEntityMeta,
+    delta: &mut primebrick_core::OrderedObject,
+    touched_props: &[String],
+) {
+    for c in meta.columns.iter().filter(|c| c.write_mode == Some("only")) {
+        if delta.get(&c.name).is_some() {
+            delta.insert(&c.name, Value::object([]));
+        }
+        if touched_props.iter().any(|t| t == &c.name) && delta.get(&c.name).is_none() {
+            delta.insert(&c.name, Value::object([]));
+        }
+    }
 }
 
 // ─── driver value codec — rows decode into the closed Value model ──────────
@@ -928,7 +954,15 @@ pub async fn execute_add(
         }
     }
 
-    let returning_cols: Vec<&str> = meta.columns.iter().map(|c| c.name.as_str()).collect();
+    // write-only columns never ride the RETURNING — write-never-read means
+    // the echo cannot carry them, and the row-derived audit delta is base
+    // truth only (the fact-of-change entries are re-added bare downstream).
+    let returning_cols: Vec<&str> = meta
+        .columns
+        .iter()
+        .filter(|c| c.write_mode != Some("only"))
+        .map(|c| c.name.as_str())
+        .collect();
     let returning = returning_cols
         .iter()
         .map(|n| format!("\"{n}\""))
@@ -1004,7 +1038,8 @@ pub async fn execute_add(
         _ => String::new(),
     };
     let row_for_delta = full_row(meta, &raw);
-    let delta = calculate_delta(&primebrick_core::OrderedObject::new(), &row_for_delta);
+    let mut delta = calculate_delta(&primebrick_core::OrderedObject::new(), &row_for_delta);
+    apply_write_only_audit_delta(meta, &mut delta, &keys);
     write_audit_row(
         conn,
         meta,
@@ -1160,6 +1195,46 @@ pub async fn execute_update(
 
     let old = preselect(conn, meta, &uuid_value).await?;
 
+    // Write-once freeze (W-WMODE.1) — mirror of repository.ts:3643-3675: once
+    // a write-once column holds a value ANY write touching it is rejected —
+    // same-value rewrite and clearing included, no correction path. A touch =
+    // the payload key present (null-out IS a touch); "holds a value" = the
+    // current cell is neither null nor empty-string — the until-set lifecycle
+    // opens exactly while the column is empty. The raise lands BEFORE any
+    // write SQL: the rejection is atomic by construction.
+    let write_once_touched: Vec<&WriteColumn> = meta
+        .columns
+        .iter()
+        .filter(|c| c.write_mode == Some("once") && user_fields.contains(&c.name))
+        .collect();
+    if !write_once_touched.is_empty()
+        && let Some(old_row) = old.as_ref()
+    {
+        let frozen: Vec<&WriteColumn> = write_once_touched
+            .iter()
+            .filter(|c| match old_row.get(&c.name) {
+                None | Some(Value::Null) => false,
+                Some(Value::Str(s)) => !s.is_empty(),
+                Some(_) => true,
+            })
+            .copied()
+            .collect();
+        if !frozen.is_empty() {
+            let plural = frozen.len() > 1;
+            let names = frozen
+                .iter()
+                .map(|c| format!("{}.{}", meta.entity_class, c.name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(validation_error(format!(
+                "update: write-once column{} {} already hold{} a value — the write-once lifecycle is absolute (no correction path)",
+                if plural { "s" } else { "" },
+                names,
+                if plural { "" } else { "s" },
+            )));
+        }
+    }
+
     let mut vals: Vec<Box<dyn ToSql + Sync>> = Vec::new();
     vals.push(Box::new(Some(actor.to_string()))); // $1 updated_by
     let mut slots: BTreeMap<String, usize> = BTreeMap::new();
@@ -1192,7 +1267,15 @@ pub async fn execute_update(
     }
     let set_sql = set_parts.join(", ");
 
-    let returning_cols: Vec<&str> = meta.columns.iter().map(|c| c.name.as_str()).collect();
+    // write-only columns never ride the RETURNING — write-never-read means
+    // the echo cannot carry them, and the row-derived audit delta is base
+    // truth only (the fact-of-change entries are re-added bare downstream).
+    let returning_cols: Vec<&str> = meta
+        .columns
+        .iter()
+        .filter(|c| c.write_mode != Some("only"))
+        .map(|c| c.name.as_str())
+        .collect();
     let returning = returning_cols
         .iter()
         .map(|n| format!("\"{n}\""))
@@ -1272,7 +1355,8 @@ pub async fn execute_update(
         .into_iter()
         .filter(|r| meta.col(r).is_some())
         .collect();
-    let delta = calculate_delta_with_forced(&old.unwrap_or_default(), &merged, &forced);
+    let mut delta = calculate_delta_with_forced(&old.unwrap_or_default(), &merged, &forced);
+    apply_write_only_audit_delta(meta, &mut delta, &user_fields);
     let entity_id = raw.get("id").cloned().or_else(|| merged.get("id").cloned());
     let entity_uuid = match raw.get("uuid") {
         Some(Value::Str(s)) => s.clone(),
@@ -1318,7 +1402,15 @@ pub async fn execute_soft_write(
     } else {
         "\"deleted_at\" = clock_timestamp(), \"deleted_by\" = $1"
     };
-    let returning_cols: Vec<&str> = meta.columns.iter().map(|c| c.name.as_str()).collect();
+    // write-only columns never ride the RETURNING — write-never-read means
+    // the echo cannot carry them, and the row-derived audit delta is base
+    // truth only (the fact-of-change entries are re-added bare downstream).
+    let returning_cols: Vec<&str> = meta
+        .columns
+        .iter()
+        .filter(|c| c.write_mode != Some("only"))
+        .map(|c| c.name.as_str())
+        .collect();
     let returning = returning_cols
         .iter()
         .map(|n| format!("\"{n}\""))
