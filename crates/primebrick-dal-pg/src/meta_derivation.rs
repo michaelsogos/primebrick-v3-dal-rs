@@ -220,6 +220,52 @@ pub fn infer_pg_type(h: &TypeHints) -> Result<String, DeriveError> {
     apply_type_modifiers(&base, h)
 }
 
+/// Mirror of resolvePgTypeForSchema — the SCHEMA cascade (entity-ts-to-pg.ts:244).
+/// Same pin order as the runtime infer cascade, but there is no `text`
+/// fallback: when nothing resolves and no annotation exists (always, on the
+/// wire plane — annotations are erased at transpile and the fixture passes
+/// an empty map) the reference THROWS. An explicit pgType trimming to empty
+/// is falsy in the reference and falls through to the pins exactly like an
+/// absent one.
+pub fn resolve_pg_type_for_schema(h: &TypeHints) -> Result<String, DeriveError> {
+    // `explicitPgType?.trim() ?? pins` — nullish coalescing: a present-but-empty
+    // explicit IS the base (never falls to the pins); `if (base)` then routes the
+    // empty string to the throw exactly like an unresolvable one.
+    let base = match h.explicit_pg_type {
+        Some(e) => e.trim().to_string(),
+        None => infer_pg_type_semantic_schema(h),
+    };
+    if !base.is_empty() {
+        return apply_type_modifiers(&base, h);
+    }
+    js_err(format!(
+        "No type information for {} — run the schema pipeline with static annotation extraction",
+        h.property_key
+    ))
+}
+
+/// The schema-cascade pin chain — unlike the runtime infer cascade there is
+/// no terminal `text` fallback: an unresolvable column yields the empty
+/// sentinel so the caller throws.
+fn infer_pg_type_semantic_schema(h: &TypeHints) -> String {
+    if let Some(at) = h.auditable_type {
+        return auditable_type_pin(at).to_string();
+    }
+    if let Some(dt) = h.deletable_type {
+        return deletable_type_pin(dt).to_string();
+    }
+    if h.synchronizable_type.is_some() {
+        return "timestamptz".to_string();
+    }
+    if h.is_key && h.key_generated.unwrap_or("identity") == "identity" {
+        return "int8".to_string();
+    }
+    if let Some(jt) = h.js_type {
+        return js_type_pin(jt).to_string();
+    }
+    String::new()
+}
+
 fn infer_pg_type_semantic(h: &TypeHints) -> String {
     if let Some(at) = h.auditable_type {
         return auditable_type_pin(at).to_string();
