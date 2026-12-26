@@ -86,7 +86,18 @@ pub struct WriteColumn {
     /// writeMode fact from authoring (`once` freeze / `only` never-read) —
     /// enforcement lives in this executor, the fact only travels here.
     pub write_mode: Option<&'static str>,
+    /// `@SequenceField` binding — the derived identity `<table>.<sqlname>`
+    /// plus the deterministic catalog uuid, known before the row exists
+    /// (entity-decorators.ts:1744-1746 mirror). Resolution lives in
+    /// sequence_runtime; the fact only travels here.
+    pub seq_bound: Option<crate::sequence_runtime::SeqBound>,
+    /// varchar capacity — the rendered sequence value never exceeds the
+    /// column length (typed refusal at claim time, never a PG truncation).
+    pub length: Option<u32>,
 }
+
+// seq-bound identity facts are runtime data — Debug/Clone derived for the
+// write-meta construction, never part of the byte contract itself.
 
 #[derive(Debug)]
 pub struct WriteEntityMeta {
@@ -192,6 +203,17 @@ pub fn write_meta_from_entity(meta: &EntityMeta) -> WriteEntityMeta {
         } else {
             c.pg_type.to_string()
         };
+        let seq_bound = c.sequence.map(|seq| {
+            let bound_name = format!("{}.{}", meta.table, c.name);
+            crate::sequence_runtime::SeqBound {
+                uuid: crate::meta_derivation::sequence_bound_uuid(&bound_name),
+                name: bound_name,
+                pattern: seq.pattern.to_string(),
+                step: seq.step as i64,
+                start: seq.start as i64,
+                tz: seq.tz.map(|t| t.to_string()),
+            }
+        });
         columns.push(WriteColumn {
             name: c.name.to_string(),
             pg_type,
@@ -199,6 +221,8 @@ pub fn write_meta_from_entity(meta: &EntityMeta) -> WriteEntityMeta {
             unique: c.unique,
             key: c.key,
             write_mode: c.write_mode,
+            seq_bound,
+            length: c.length,
         });
     }
     // domain input excludes the entity handles — id/uuid are server-managed
@@ -793,7 +817,7 @@ fn resolve_actor_name(actor: &str) -> Option<String> {
 /// (meta.audit_trail) — mirror of the reference `@AuditTrail()` gating.
 #[allow(clippy::too_many_arguments)] // the parameter list IS the reference signature — bundling would invent structure
 pub async fn write_audit_row(
-    conn: &tokio_postgres::Client,
+    conn: &impl tokio_postgres::GenericClient,
     meta: &WriteEntityMeta,
     entity_id: Option<&Value>,
     entity_uuid: &str,
@@ -899,8 +923,56 @@ fn full_row(
 
 // ─── the write operations ───────────────────────────────────────────────────
 
+/// RS-W41 — seq-bound columns force the transaction envelope exactly like
+/// the reference (repository.ts:2183-2196): the counter claim and the entity
+/// write are ONE atomic unit — a failing write rolls the range back, no
+/// holes no doubles. Resolution mutates the payload copy BEFORE key
+/// derivation: an omission-allocated column becomes a plain rendered
+/// literal, indistinct from user input for everything downstream. The
+/// signature takes `&mut Client` because opening the envelope is a
+/// connection-state mutation — enforcement is constructive, never caller
+/// discipline.
 pub async fn execute_add(
     conn: &tokio_postgres::Client,
+    meta: &WriteEntityMeta,
+    payload: &primebrick_core::OrderedObject,
+    actor: &str,
+) -> Result<primebrick_core::OrderedObject, DalError> {
+    let has_seq = meta.columns.iter().any(|c| c.seq_bound.is_some());
+    if !has_seq {
+        return execute_add_inner(conn, meta, payload, actor).await;
+    }
+    let mut resolved = payload.clone();
+    // The reference's lazy mini-tx IS raw transaction-control statements on
+    // the shared connection (repository.ts:641 `client.query("BEGIN")`) —
+    // the transaction is a property of the connection, never of a client
+    // object. tokio-postgres type-level Transaction would demand &mut and a
+    // lane-wide cascade for zero semantic gain: the byte-faithful mirror is
+    // the same BEGIN/COMMIT/ROLLBACK the reference sends, awaited in order
+    // inside this body so no interleaving can exist. Nesting (the caller's
+    // tx owning the boundary) is the reference's tx-bound path — the lane
+    // has no tx-bound callers yet; the lazy mini-tx is the whole scope.
+    conn.batch_execute("BEGIN").await.map_err(pg_bare)?;
+    let outcome: Result<primebrick_core::OrderedObject, DalError> = async {
+        crate::sequence_runtime::resolve_seq_columns(conn, meta, &mut resolved, "create", actor)
+            .await?;
+        execute_add_inner(conn, meta, &resolved, actor).await
+    }
+    .await;
+    match outcome {
+        Ok(row) => {
+            conn.batch_execute("COMMIT").await.map_err(pg_bare)?;
+            Ok(row)
+        }
+        Err(err) => {
+            let _ = conn.batch_execute("ROLLBACK").await;
+            Err(err)
+        }
+    }
+}
+
+async fn execute_add_inner(
+    conn: &impl tokio_postgres::GenericClient,
     meta: &WriteEntityMeta,
     payload: &primebrick_core::OrderedObject,
     actor: &str,
@@ -1080,7 +1152,7 @@ fn sqlstate_static(code: &str) -> &'static str {
 }
 
 async fn disambiguate_zero_rows(
-    conn: &tokio_postgres::Client,
+    conn: &impl tokio_postgres::GenericClient,
     meta: &WriteEntityMeta,
     conds: &[(String, Value, String)],
     expected_version: &Value,
@@ -1154,7 +1226,7 @@ fn extract_version(
 }
 
 async fn preselect(
-    conn: &tokio_postgres::Client,
+    conn: &impl tokio_postgres::GenericClient,
     meta: &WriteEntityMeta,
     uuid_value: &Value,
 ) -> Result<Option<primebrick_core::OrderedObject>, DalError> {
@@ -1169,8 +1241,42 @@ async fn preselect(
     }
 }
 
+/// RS-W41 — seq directives on update reallocate explicitly in-transaction,
+/// same envelope as execute_add (mirror of repository.ts:3509-3526).
 pub async fn execute_update(
     conn: &tokio_postgres::Client,
+    meta: &WriteEntityMeta,
+    payload: &primebrick_core::OrderedObject,
+    actor: &str,
+) -> Result<primebrick_core::OrderedObject, DalError> {
+    let has_seq = meta.columns.iter().any(|c| c.seq_bound.is_some());
+    if !has_seq {
+        return execute_update_inner(conn, meta, payload, actor).await;
+    }
+    let mut resolved = payload.clone();
+    // same raw-statement mini-tx discipline as execute_add — byte-faithful
+    // mirror of the reference's lazy envelope.
+    conn.batch_execute("BEGIN").await.map_err(pg_bare)?;
+    let outcome: Result<primebrick_core::OrderedObject, DalError> = async {
+        crate::sequence_runtime::resolve_seq_columns(conn, meta, &mut resolved, "update", actor)
+            .await?;
+        execute_update_inner(conn, meta, &resolved, actor).await
+    }
+    .await;
+    match outcome {
+        Ok(row) => {
+            conn.batch_execute("COMMIT").await.map_err(pg_bare)?;
+            Ok(row)
+        }
+        Err(err) => {
+            let _ = conn.batch_execute("ROLLBACK").await;
+            Err(err)
+        }
+    }
+}
+
+async fn execute_update_inner(
+    conn: &impl tokio_postgres::GenericClient,
     meta: &WriteEntityMeta,
     payload: &primebrick_core::OrderedObject,
     actor: &str,
@@ -1377,7 +1483,7 @@ pub async fn execute_update(
 }
 
 pub async fn execute_soft_write(
-    conn: &tokio_postgres::Client,
+    conn: &impl tokio_postgres::GenericClient,
     meta: &WriteEntityMeta,
     payload: &primebrick_core::OrderedObject,
     actor: &str,
@@ -1479,7 +1585,7 @@ pub async fn execute_soft_write(
 }
 
 pub async fn execute_delete(
-    conn: &tokio_postgres::Client,
+    conn: &impl tokio_postgres::GenericClient,
     meta: &WriteEntityMeta,
     payload: &primebrick_core::OrderedObject,
     actor: &str,
@@ -1488,7 +1594,7 @@ pub async fn execute_delete(
 }
 
 pub async fn execute_restore(
-    conn: &tokio_postgres::Client,
+    conn: &impl tokio_postgres::GenericClient,
     meta: &WriteEntityMeta,
     payload: &primebrick_core::OrderedObject,
     actor: &str,
@@ -1690,7 +1796,7 @@ fn hydrate_row(
 
 #[allow(clippy::too_many_arguments)]
 async fn select_rows(
-    conn: &tokio_postgres::Client,
+    conn: &impl tokio_postgres::GenericClient,
     meta: &WriteEntityMeta,
     filters: &[ReadFilter],
     sorting: &[ReadSort],
@@ -1720,7 +1826,7 @@ async fn select_rows(
 }
 
 pub async fn execute_find_by_uuid(
-    conn: &tokio_postgres::Client,
+    conn: &impl tokio_postgres::GenericClient,
     meta: &WriteEntityMeta,
     uuid_value: &str,
     throw_if_not_found: bool,
@@ -1763,7 +1869,7 @@ pub async fn execute_find_by_uuid(
 }
 
 pub async fn execute_find_by_id(
-    conn: &tokio_postgres::Client,
+    conn: &impl tokio_postgres::GenericClient,
     meta: &WriteEntityMeta,
     id_value: &Value,
     throw_if_not_found: bool,
@@ -1805,7 +1911,7 @@ pub async fn execute_find_by_id(
 }
 
 pub async fn execute_find(
-    conn: &tokio_postgres::Client,
+    conn: &impl tokio_postgres::GenericClient,
     meta: &WriteEntityMeta,
     filters: &[ReadFilter],
     sorting: &[ReadSort],
@@ -1836,7 +1942,7 @@ pub async fn execute_find(
 }
 
 pub async fn execute_find_all(
-    conn: &tokio_postgres::Client,
+    conn: &impl tokio_postgres::GenericClient,
     meta: &WriteEntityMeta,
     filters: &[ReadFilter],
     sorting: &[ReadSort],
@@ -1856,7 +1962,7 @@ pub async fn execute_find_all(
 }
 
 pub async fn execute_find_by_page(
-    conn: &tokio_postgres::Client,
+    conn: &impl tokio_postgres::GenericClient,
     meta: &WriteEntityMeta,
     page: i64,
     records_per_page: i64,
@@ -1909,7 +2015,7 @@ pub async fn execute_find_by_page(
 }
 
 pub async fn execute_exists(
-    conn: &tokio_postgres::Client,
+    conn: &impl tokio_postgres::GenericClient,
     meta: &WriteEntityMeta,
     filters: &[ReadFilter],
     deleted_records: Option<&str>,
