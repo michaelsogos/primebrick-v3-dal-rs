@@ -97,6 +97,13 @@ impl ServiceError {
             message,
         }
     }
+    pub fn not_found(message: String) -> Self {
+        ServiceError {
+            js_name: "NotFoundError",
+            code: "NOT_FOUND",
+            message,
+        }
+    }
     pub fn internal(message: String) -> Self {
         ServiceError {
             js_name: "Error",
@@ -790,6 +797,14 @@ impl<'a> EntityService<'a> {
             if c.key && !c.unique && c.name != "uuid" {
                 continue; // surrogate id — join plumbing, never wire
             }
+            // writeMode:"only" (W-WMODE.1 — mirror of projectAllExceptSurrogateId,
+            // entity-service.ts:708-722): write-never-read — excluded from EVERY
+            // projection this shared builder feeds, so PG never returns it on
+            // generic paths and no downstream strip logic is ever load-bearing.
+            // The only escape is explicit code-authored leaf reads.
+            if c.write_mode == Some("only") {
+                continue;
+            }
             projections.push(format!("{base_ref}.{}", quote_ident(c.name)));
         }
         let mut joins = Vec::new();
@@ -1009,6 +1024,63 @@ impl<'a> EntityService<'a> {
         out.insert("page_size", Value::Number(page_size as f64));
         out.insert("total", Value::bigint(total));
         Ok(Value::Object(out))
+    }
+
+    /// The by-uuid door — mirror of entity-service.ts get: the reference reads
+    /// through the FULL read composition (projections + display joins), never
+    /// the write-executor find: the row carries the actor ref enrichment
+    /// triplets exactly like the list rows, the surrogate id never reaches
+    /// the wire. writeMode:"only" exclusion is inherited from the shared
+    /// list_shape — the service plane never projects never-read columns.
+    pub async fn get(&self, uuid: &str) -> ServiceResult<Value> {
+        let (projections, joins) = self.list_shape();
+        let base_ref = self.entity_qualified();
+        let has_deleted_at = self
+            .entity
+            .columns
+            .iter()
+            .any(|c| matches!(c.deletable, Some("deleted_at")));
+        let conditions = vec![Value::object([
+            ("field".to_string(), Value::string("uuid")),
+            ("op".to_string(), Value::string("=")),
+            ("value".to_string(), Value::string(uuid)),
+        ])];
+        let translated = self
+            .translate_filters(&conditions, "AND")?
+            .unwrap_or_default();
+        let pg_type_of = |key: &str| self.pg_type_of(key);
+        let (sql, params) = build_select(
+            &base_ref,
+            &projections,
+            &joins,
+            &translated,
+            "EXCLUDED",
+            has_deleted_at,
+            &[],
+            Some(1),
+            0,
+            false,
+            &pg_type_of,
+        )
+        .map_err(ServiceError::internal)?;
+        let rows = self.run_select(&sql, &params).await?;
+        if rows.is_empty() {
+            return Err(ServiceError::not_found(format!(
+                "No {} found with uuid {uuid}",
+                self.entity.table
+            )));
+        }
+        let row = rows.into_iter().next().unwrap();
+        if let Value::Object(obj) = row {
+            let mut shaped = OrderedObject::new();
+            for (k, v) in obj.iter() {
+                shaped.insert(k, to_dto_value(v));
+            }
+            return Ok(Value::Object(shaped));
+        }
+        Err(ServiceError::internal(
+            "get: row decode shape unexpected".to_string(),
+        ))
     }
 
     /// Execute one composed SELECT — params bind type-exact per target column
