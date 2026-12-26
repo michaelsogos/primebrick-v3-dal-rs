@@ -26,12 +26,14 @@ pub fn display_template_keys(template: &str) -> Vec<String> {
     let bytes = template.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            if let Some(close) = template[i + 2..].find('}') {
-                keys.push(template[i + 2..i + 2 + close].trim().to_string());
-                i += 2 + close + 1;
-                continue;
-            }
+        if bytes[i] == b'$'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'{'
+            && let Some(close) = template[i + 2..].find('}')
+        {
+            keys.push(template[i + 2..i + 2 + close].trim().to_string());
+            i += 2 + close + 1;
+            continue;
         }
         i += 1;
     }
@@ -54,30 +56,32 @@ pub fn render_display_template(
     let bytes = template.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
-            if let Some(close) = template[i + 2..].find('}') {
-                let end = i + 2 + close;
-                if i > last {
-                    operands.push(sql_literal(&template[last..i]));
-                }
-                let key = template[i + 2..end].trim();
-                let col = entity.columns.iter().find(|c| c.name == key);
-                let Some(col) = col else {
-                    return Err(format!(
-                        "display template \"{template}\": ${{{key}}} is not a column of {}",
-                        entity.entity_class
-                    ));
-                };
-                let ref_sql = format!("{}.{}::text", quote_ident(alias), quote_ident(col.name));
-                guards.push(ref_sql.clone());
-                operands.push(format!("COALESCE({ref_sql}, '')"));
-                if i == 0 && end + 1 == template.len() {
-                    bare_ref = Some(ref_sql);
-                }
-                last = end + 1;
-                i = end + 1;
-                continue;
+        if bytes[i] == b'$'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'{'
+            && let Some(close) = template[i + 2..].find('}')
+        {
+            let end = i + 2 + close;
+            if i > last {
+                operands.push(sql_literal(&template[last..i]));
             }
+            let key = template[i + 2..end].trim();
+            let col = entity.columns.iter().find(|c| c.name == key);
+            let Some(col) = col else {
+                return Err(format!(
+                    "display template \"{template}\": ${{{key}}} is not a column of {}",
+                    entity.entity_class
+                ));
+            };
+            let ref_sql = format!("{}.{}::text", quote_ident(alias), quote_ident(col.name));
+            guards.push(ref_sql.clone());
+            operands.push(format!("COALESCE({ref_sql}, '')"));
+            if i == 0 && end + 1 == template.len() {
+                bare_ref = Some(ref_sql);
+            }
+            last = end + 1;
+            i = end + 1;
+            continue;
         }
         i += 1;
     }

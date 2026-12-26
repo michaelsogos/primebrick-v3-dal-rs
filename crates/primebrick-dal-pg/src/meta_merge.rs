@@ -324,6 +324,18 @@ pub fn with_column_constraints(meta: &Value, entity: &EntityMeta) -> Result<Valu
     // phys lookup by column name
     let phys_by_key = |key: &str| entity.columns.iter().find(|c| c.name == key);
 
+    // `@IanaOf` class bindings — instant sqlName → zone sqlName, inverted at
+    // derivation: the binding is authored on the ZONE column, the served
+    // `datetime_iana_toggle` derives on the INSTANT column. Hand-authoring the
+    // toggle anywhere is drift — the class owns the binding
+    // (column-constraints.ts:125-131).
+    let mut iana_zone_by_instant: Vec<(&str, &str)> = Vec::new();
+    for phys in entity.columns {
+        if let Some(partner) = phys.iana_of {
+            iana_zone_by_instant.push((partner, phys.name));
+        }
+    }
+
     // derivation injection — append order is byte contract:
     // nullable, default?, db_default?, max_length?, pg_type, managed?,
     // options_source?(actor), audited?, ref? — overwrites in place.
@@ -397,6 +409,18 @@ pub fn with_column_constraints(meta: &Value, entity: &EntityMeta) -> Result<Valu
         }
         if phys.write_mode == Some("only") {
             col.insert("write_only", Value::Bool(true));
+        }
+        // `@IanaOf` partner — the pair binding is a class fact like the seq
+        // binding: the instant column's served meta carries the toggle naming
+        // its zone column; never authored by hand (column-constraints.ts:199).
+        if let Some((_, zone)) = iana_zone_by_instant
+            .iter()
+            .find(|(instant, _)| *instant == key)
+        {
+            col.insert(
+                "datetime_iana_toggle",
+                Value::object([("record_iana_field".to_string(), Value::string(*zone))]),
+            );
         }
     };
 
