@@ -98,7 +98,9 @@ mod tests {
         assert!(!col("label").nullable);
     }
 }
+pub mod display_template;
 pub mod entity_events;
+pub mod entity_registry;
 pub mod executor;
 pub mod meta_derivation;
 pub mod meta_merge;
