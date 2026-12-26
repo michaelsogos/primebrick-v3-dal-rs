@@ -663,12 +663,7 @@ impl<'a> EntityService<'a> {
     fn build_search_filter(
         &self,
         q: &Value,
-        ref_shape: Option<&(
-            Vec<(String, String, String)>,
-            Vec<String>,
-            std::collections::HashSet<String>,
-            std::collections::HashMap<String, String>,
-        )>,
+        ref_shape: Option<&RefDisplayShape>,
     ) -> ServiceResult<Option<FilterExpr>> {
         let search_raw = q.as_object().and_then(|o| o.get("search"));
         let search_text = match search_raw {
@@ -821,6 +816,16 @@ impl<'a> EntityService<'a> {
     }
 }
 
+/// The ref-display join resolution bundle — joins, projections, name-keys
+/// and the per-column render SQL of one list execution. Factored per clippy
+/// type-complexity: the shape is one logical unit, never four separate collections.
+type RefDisplayShape = (
+    Vec<(String, String, String)>,
+    Vec<String>,
+    std::collections::HashSet<String>,
+    std::collections::HashMap<String, String>,
+);
+
 /// the invariant composition inputs of one list execution — everything
 /// build_select needs except limit/offset, grouped so the page run and the
 /// out-of-range probe share one shape.
@@ -850,14 +855,7 @@ impl<'a> EntityService<'a> {
     /// exemption are segregation-refused, silently. Secured-template targets
     /// skip the SQL render (ciphertext can never SQL-render — the app-side
     /// composition pass is the fle-family debt, ledgered scope boundary).
-    fn ref_display_shape(
-        &self,
-    ) -> (
-        Vec<(String, String, String)>,
-        Vec<String>,
-        std::collections::HashSet<String>,
-        std::collections::HashMap<String, String>,
-    ) {
+    fn ref_display_shape(&self) -> RefDisplayShape {
         let mut joins = Vec::new();
         let mut projections = Vec::new();
         let mut name_keys = std::collections::HashSet::new();
@@ -936,12 +934,7 @@ impl<'a> EntityService<'a> {
     /// → deleted, mirroring buildAuditableJoinsSelective emission.
     fn list_shape(
         &self,
-        ref_shape: Option<&(
-            Vec<(String, String, String)>,
-            Vec<String>,
-            std::collections::HashSet<String>,
-            std::collections::HashMap<String, String>,
-        )>,
+        ref_shape: Option<&RefDisplayShape>,
     ) -> (Vec<String>, Vec<(String, String, String)>) {
         let base_ref = self.entity_qualified();
         let mut projections = Vec::new();
