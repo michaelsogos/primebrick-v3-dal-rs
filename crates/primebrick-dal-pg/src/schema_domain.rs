@@ -148,6 +148,14 @@ pub fn configure_schema_domain(
     Ok(domain)
 }
 
+/// Shared-table reader for the ref-display join segregation guard (RS-W39) —
+/// the same read the internal resolution performs, exposed for the entity
+/// service composition. Empty when no domain is configured: every cross-schema
+/// target is segregation-refused, exactly like the reference's `undefined`.
+pub fn schema_domain_shared_tables() -> Vec<String> {
+    domain_read(|d| d.map(|dom| dom.shared_tables.clone()).unwrap_or_default())
+}
+
 /// Test hook — clears the configured domain.
 pub fn reset_schema_domain() {
     *DOMAIN.write().expect("schema domain lock poisoned") = None;

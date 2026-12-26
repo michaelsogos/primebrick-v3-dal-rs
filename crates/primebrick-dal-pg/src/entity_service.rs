@@ -276,7 +276,19 @@ impl<'a> EntityService<'a> {
         entity: &'static EntityMeta,
         meta: Value,
         actor_token: &str,
-    ) -> EntityService<'a> {
+        display: Option<&str>,
+    ) -> ServiceResult<EntityService<'a>> {
+        // ref-display registration (RS-W39 — mirror of entity-service.ts:793
+        // registerEntityService at construction): every service self-registers
+        // under its derived api name so domain @Ref joins resolve their
+        // target's facts from the process-global map. Construction-time
+        // validation mirrors the reference selfDisplaySql render: an unknown
+        // ${key} is a typed ValidationError HERE, never a runtime 42703.
+        if let Some(tpl) = display {
+            crate::display_template::render_display_template(tpl, entity, "clone_src")
+                .map_err(ServiceError::validation)?;
+        }
+        crate::entity_registry::register_entity_service(entity, display, None);
         let cols: std::collections::HashMap<&str, &crate::meta::ColumnMeta> =
             entity.columns.iter().map(|c| (c.name, c)).collect();
         let empty_vec: &[Value] = &[];
@@ -344,7 +356,7 @@ impl<'a> EntityService<'a> {
                 actor_columns.push(c.name.to_string());
             }
         }
-        EntityService {
+        Ok(EntityService {
             client,
             entity,
             meta,
@@ -353,7 +365,7 @@ impl<'a> EntityService<'a> {
             filterable,
             sortable,
             actor_columns,
-        }
+        })
     }
 
     // ── coercions — entity-service.ts byte-faithful ─────────────────────────
@@ -648,7 +660,16 @@ impl<'a> EntityService<'a> {
 
     // ── search — entity-service.ts buildListFilters search branch ──────────
 
-    fn build_search_filter(&self, q: &Value) -> ServiceResult<Option<FilterExpr>> {
+    fn build_search_filter(
+        &self,
+        q: &Value,
+        ref_shape: Option<&(
+            Vec<(String, String, String)>,
+            Vec<String>,
+            std::collections::HashSet<String>,
+            std::collections::HashMap<String, String>,
+        )>,
+    ) -> ServiceResult<Option<FilterExpr>> {
         let search_raw = q.as_object().and_then(|o| o.get("search"));
         let search_text = match search_raw {
             Some(Value::Str(s)) if !s.trim().is_empty() => s.trim().to_string(),
@@ -688,6 +709,17 @@ impl<'a> EntityService<'a> {
         allowed.insert("uuid".to_string());
         for ac in &self.actor_columns {
             allowed.insert(ac.clone());
+        }
+        // W-REFJOIN — a column carrying an active display join is searchable
+        // on its `{key}_name` surface by construction (entity-service.ts:1398).
+        let empty_keys = std::collections::HashSet::new();
+        let empty_sql = std::collections::HashMap::new();
+        let (ref_name_keys, ref_display_sql) = match ref_shape {
+            Some(rs) => (&rs.2, &rs.3),
+            None => (&empty_keys, &empty_sql),
+        };
+        for nk in ref_name_keys.iter() {
+            allowed.insert(nk.clone());
         }
         let rejected: Vec<String> = fields
             .iter()
@@ -753,6 +785,25 @@ impl<'a> EntityService<'a> {
                 });
                 continue;
             }
+            if ref_name_keys.contains(f) {
+                // domain ref joined-name search (RS-W39 — mirror of
+                // entity-service.ts:1439): the search matches the DISPLAYED
+                // surface the user reads, COALESCE'd onto the raw uuid text —
+                // same fallback shape as the *_name projection, so searching
+                // an orphan uuid fragment still finds the row.
+                if let Some(display_sql) = ref_display_sql.get(f) {
+                    ors.push(FilterExpr::Expr {
+                        left_sql: format!(
+                            "COALESCE({display_sql}, {base_ref}.{}::text)",
+                            quote_ident(f)
+                        ),
+                        op: "ILIKE".to_string(),
+                        right_sql: "%s ESCAPE '#'".to_string(),
+                        right_params: vec![Value::string(&needle)],
+                    });
+                    continue;
+                }
+            }
             ors.push(fv(f, "ILIKE", Value::string(&needle), "OR"));
         }
         if !ors.is_empty() {
@@ -786,11 +837,112 @@ struct ListShape {
 // ─── shape: projections + joins for the actor display columns ───────────────
 
 impl<'a> EntityService<'a> {
+    /// Per-request resolution of the domain ref display joins — mirror of
+    /// entity-service.ts refDisplayJoinsFor (lines 1017-1088), NEVER frozen at
+    /// construction (the reference rebuilds joinsFor() per request exactly
+    /// because the registry warms after construction).
+    ///
+    /// Returns (joins, projections, name_keys, display_sql_by_col) — the SQL
+    /// surface plus the sort/search integration facts. Skip rules verbatim:
+    /// clone/audit/deletable columns never join as domain refs; unregistered
+    /// target or null display → no join, NO `_name` key at all — the honest
+    /// structural degradation; cross-schema targets outside the shared-table
+    /// exemption are segregation-refused, silently. Secured-template targets
+    /// skip the SQL render (ciphertext can never SQL-render — the app-side
+    /// composition pass is the fle-family debt, ledgered scope boundary).
+    fn ref_display_shape(
+        &self,
+    ) -> (
+        Vec<(String, String, String)>,
+        Vec<String>,
+        std::collections::HashSet<String>,
+        std::collections::HashMap<String, String>,
+    ) {
+        let mut joins = Vec::new();
+        let mut projections = Vec::new();
+        let mut name_keys = std::collections::HashSet::new();
+        let mut display_sql_by_col = std::collections::HashMap::new();
+        let shared: std::collections::HashSet<String> =
+            crate::schema_domain::schema_domain_shared_tables()
+                .into_iter()
+                .collect();
+        let base_ref = self.entity_qualified();
+        for c in self.entity.columns {
+            let Some(ref_entity) = c.ref_entity else {
+                continue;
+            };
+            if c.clone_facet.is_some() {
+                continue;
+            }
+            if c.audit.is_some() || c.deletable.is_some() {
+                continue;
+            }
+            let Some(target) = crate::entity_registry::lookup_entity_service(ref_entity) else {
+                continue;
+            };
+            let Some(template) = target.display.clone() else {
+                continue;
+            };
+            let tdecl = target.entity;
+            if tdecl.schema != self.entity.schema && !shared.contains(tdecl.table) {
+                continue;
+            }
+            let tuid = tdecl
+                .columns
+                .iter()
+                .find(|tc| tc.name == "uuid" || tc.unique)
+                .map(|tc| tc.name);
+            let Some(tuid) = tuid else { continue };
+            let keys = crate::display_template::display_template_keys(&template);
+            let secured_target = keys.iter().any(|k| {
+                tdecl
+                    .columns
+                    .iter()
+                    .any(|tc| tc.name == k.as_str() && tc.field_secured)
+            });
+            if secured_target {
+                continue; // app-side composition owns this display — never SQL
+            }
+            let alias = format!("ref_{}", c.name);
+            let display_sql =
+                match crate::display_template::render_display_template(&template, tdecl, &alias) {
+                    Ok(sql) => sql,
+                    Err(_) => continue, // template validated at registration — never here
+                };
+            joins.push((
+                format!("{}.{}", quote_ident(tdecl.schema), quote_ident(tdecl.table)),
+                alias.clone(),
+                format!(
+                    "{}.{} = {base_ref}.{}",
+                    quote_ident(&alias),
+                    quote_ident(tuid),
+                    quote_ident(c.name)
+                ),
+            ));
+            projections.push(format!(
+                "COALESCE({display_sql}, {base_ref}.{}::text) AS {}",
+                quote_ident(c.name),
+                quote_ident(&format!("{}_name", c.name))
+            ));
+            name_keys.insert(c.name.to_string());
+            display_sql_by_col.insert(c.name.to_string(), display_sql);
+        }
+        (joins, projections, name_keys, display_sql_by_col)
+    }
+
     /// SELECT projections in contract order: physical columns minus the
     /// surrogate PK in declaration order, then per actor column the display
     /// COALESCE + the two verdict projections — join order created → updated
     /// → deleted, mirroring buildAuditableJoinsSelective emission.
-    fn list_shape(&self) -> (Vec<String>, Vec<(String, String, String)>) {
+    fn list_shape(
+        &self,
+        ref_shape: Option<&(
+            Vec<(String, String, String)>,
+            Vec<String>,
+            std::collections::HashSet<String>,
+            std::collections::HashMap<String, String>,
+        )>,
+    ) -> (Vec<String>, Vec<(String, String, String)>) {
         let base_ref = self.entity_qualified();
         let mut projections = Vec::new();
         for c in self.entity.columns {
@@ -853,6 +1005,19 @@ impl<'a> EntityService<'a> {
                 quote_ident(&format!("{col}_ref_key"))
             ));
         }
+        // ── domain @Ref display joins (RS-W39) — per-request resolution,
+        // appended AFTER the actor machinery exactly like the reference
+        // joinsFor() emission order (auditable joins, then refDisplayJoinsFor).
+        let owned;
+        let rs = match ref_shape {
+            Some(rs) => rs,
+            None => {
+                owned = self.ref_display_shape();
+                &owned
+            }
+        };
+        joins.extend(rs.0.iter().cloned());
+        projections.extend(rs.1.iter().cloned());
         (projections, joins)
     }
 
@@ -891,8 +1056,13 @@ impl<'a> EntityService<'a> {
         };
         self.assert_sortable_key(&sort_key)?;
 
+        // ONE per-request ref-join resolution (RS-W39 — mirror of the
+        // reference joinsFor() rebuilt per request): search, sort, shape all
+        // consume the same facts, so the registry is consulted exactly once.
+        let ref_shape = self.ref_display_shape();
+
         let mut filters: Vec<FilterExpr> = Vec::new();
-        if let Some(search_filter) = self.build_search_filter(q)? {
+        if let Some(search_filter) = self.build_search_filter(q, Some(&ref_shape))? {
             filters.push(search_filter);
         }
         if let Some(Value::Array(conds)) = q.as_object().and_then(|o| o.get("filters"))
@@ -910,7 +1080,7 @@ impl<'a> EntityService<'a> {
 
         let deleted_mode =
             Self::coerce_deleted_records(q.as_object().and_then(|o| o.get("deleted_records")))?;
-        let (projections, joins) = self.list_shape();
+        let (projections, joins) = self.list_shape(Some(&ref_shape));
         let base_ref = self.entity_qualified();
 
         // sorting — joined-name keys order on the projected *_name alias (the
@@ -1033,7 +1203,7 @@ impl<'a> EntityService<'a> {
     /// the wire. writeMode:"only" exclusion is inherited from the shared
     /// list_shape — the service plane never projects never-read columns.
     pub async fn get(&self, uuid: &str) -> ServiceResult<Value> {
-        let (projections, joins) = self.list_shape();
+        let (projections, joins) = self.list_shape(None);
         let base_ref = self.entity_qualified();
         let has_deleted_at = self
             .entity
@@ -1121,6 +1291,7 @@ pub fn make_entity_service<'a>(
     entity: &'static EntityMeta,
     meta: Value,
     actor_token: &str,
+    display: Option<&str>,
 ) -> ServiceResult<EntityService<'a>> {
     if meta.as_object().is_none() {
         return Err(ServiceError::validation(format!(
@@ -1128,5 +1299,5 @@ pub fn make_entity_service<'a>(
             entity.entity_class
         )));
     }
-    Ok(EntityService::new(client, entity, meta, actor_token))
+    EntityService::new(client, entity, meta, actor_token, display)
 }
