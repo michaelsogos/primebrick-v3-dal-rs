@@ -100,6 +100,7 @@ mod tests {
 }
 pub mod entity_events;
 pub mod executor;
+pub mod meta_derivation;
 pub mod meta_merge;
 pub mod migrations;
 pub mod schema_domain;
