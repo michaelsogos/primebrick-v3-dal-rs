@@ -172,7 +172,7 @@ impl Default for ParamWriter {
 /// column's base pg type for the ILIKE cast decision AND the param typing.
 pub fn render_filter(
     expr: &FilterExpr,
-    pg_type_of: &dyn Fn(&str) -> Option<String>,
+    pg_type_of: &(dyn Fn(&str) -> Option<String> + Send + Sync),
     w: &mut ParamWriter,
     base_ref: &str,
 ) -> Result<String, String> {
@@ -270,7 +270,7 @@ pub fn render_where(
     deleted_mode: &str,
     has_deleted_at: bool,
     w: &mut ParamWriter,
-    pg_type_of: &dyn Fn(&str) -> Option<String>,
+    pg_type_of: &(dyn Fn(&str) -> Option<String> + Send + Sync),
     base_ref: &str,
 ) -> Result<Vec<String>, String> {
     let mut where_parts: Vec<String> = Vec::new();
@@ -327,7 +327,7 @@ pub fn build_select(
     limit: Option<i64>,
     offset: i64,
     include_total_records_window: bool,
-    pg_type_of: &dyn Fn(&str) -> Option<String>,
+    pg_type_of: &(dyn Fn(&str) -> Option<String> + Send + Sync),
 ) -> Result<ComposedSelect, String> {
     let mut w = ParamWriter::new();
     let mut proj: Vec<String> = projections.to_vec();

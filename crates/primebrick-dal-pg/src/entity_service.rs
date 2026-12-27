@@ -1104,7 +1104,7 @@ impl<'a> EntityService<'a> {
         async fn run_page(
             svc: &EntityService<'_>,
             shape: &ListShape,
-            pg_type_of: &dyn Fn(&str) -> Option<String>,
+            pg_type_of: &(dyn Fn(&str) -> Option<String> + Send + Sync),
             p: i64,
             ps: i64,
         ) -> ServiceResult<Vec<Value>> {
@@ -1254,7 +1254,7 @@ impl<'a> EntityService<'a> {
         sql: &str,
         params: &[(Value, Option<String>)],
     ) -> ServiceResult<Vec<Value>> {
-        let mut bound: Vec<Box<dyn tokio_postgres::types::ToSql + Sync>> = Vec::new();
+        let mut bound: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = Vec::new();
         for (value, pg_type) in params {
             let typed = crate::executor::bind_typed(value, pg_type.as_deref().unwrap_or("text"))
                 .map_err(ServiceError::internal)?;
@@ -1293,4 +1293,109 @@ pub fn make_entity_service<'a>(
         )));
     }
     EntityService::new(client, entity, meta, actor_token, display)
+}
+
+// ─── write plane — RS-P2 pilot surface ─────────────────────────────────────
+//
+// The service-level write orchestration, mirror of the reference
+// entity-service add/update/delete thin layer over the executor: the
+// executor owns the SQL truth (conformance-measured in the write-path
+// surface), the service owns the translation from the wire vocabulary
+// (uuids/versions in the DTO shape) into the executor payload, and the DTO
+// shaping of the returned row. FLE/cache/event decorations are pilot-scope
+// excluded — entities carrying no secured columns never consult custody,
+// and the events port arrives with the events wave.
+
+fn payload_object(entity: &Value, op: &str) -> ServiceResult<OrderedObject> {
+    let Some(obj) = entity.as_object() else {
+        return Err(ServiceError::validation(format!(
+            "{op}: entity payload must be an object"
+        )));
+    };
+    let mut out = OrderedObject::new();
+    for (k, v) in obj.iter() {
+        out.insert(k.to_string(), v.clone());
+    }
+    Ok(out)
+}
+
+fn shape_row_dto(row: &OrderedObject) -> Value {
+    let mut out = OrderedObject::new();
+    for (k, v) in row.iter() {
+        out.insert(k.to_string(), to_dto_value(v));
+    }
+    Value::Object(out)
+}
+
+fn dal_to_service(err: crate::executor::DalError) -> ServiceError {
+    // typed dal errors keep their stable code — the wire error contract
+    // survives the translation verbatim; bare pg errors degrade to internal.
+    let js_name: &'static str = match err.js_name {
+        Some("ValidationErrorDal") | Some("ValidationError") | Some("MissingVersionErrorDal") => {
+            "ValidationError"
+        }
+        Some("NotFoundErrorDal") | Some("NotFoundError") | Some("RecordVanishedErrorDal") => {
+            "NotFoundError"
+        }
+        Some(_) => "ServiceError",
+        None => "ServiceError",
+    };
+    let code: &'static str = match err.code {
+        Some("VALIDATION") | Some("ERR02") => "VALIDATION",
+        Some("ERR03") => "NOT_FOUND",
+        Some(other) => other,
+        None if js_name == "ValidationError" => "VALIDATION",
+        None if js_name == "NotFoundError" => "NOT_FOUND",
+        None => "INTERNAL",
+    };
+    ServiceError {
+        js_name,
+        code,
+        message: err.message,
+    }
+}
+
+impl<'a> EntityService<'a> {
+    /// create — entity DTO object in, inserted row DTO out. The executor
+    /// validates unknown columns, enforces uniqueness with the typed
+    /// conflict raise and stamps the audit family — the service never
+    /// restates any of it.
+    pub async fn create(&self, entity: &Value) -> ServiceResult<Value> {
+        let payload = payload_object(entity, "create")?;
+        let wmeta = crate::executor::write_meta_from_entity(self.entity);
+        let row = crate::executor::execute_add(self.client, &wmeta, &payload, &self.actor_token)
+            .await
+            .map_err(dal_to_service)?;
+        Ok(shape_row_dto(&row))
+    }
+
+    /// update — the uuid rides the route, the version rides the payload
+    /// (optimistic-concurrency contract of the reference: the client echoes
+    /// the version it read). The payload object is the entity DTO with the
+    /// route uuid forced in — a payload-supplied mismatched uuid never
+    /// overrides the route identity.
+    pub async fn update(&self, uuid: &str, entity: &Value) -> ServiceResult<Value> {
+        let mut payload = payload_object(entity, "update")?;
+        payload.insert("uuid", Value::string(uuid));
+        let wmeta = crate::executor::write_meta_from_entity(self.entity);
+        let row = crate::executor::execute_update(self.client, &wmeta, &payload, &self.actor_token)
+            .await
+            .map_err(dal_to_service)?;
+        Ok(shape_row_dto(&row))
+    }
+
+    /// delete — soft-write by construction (the entity carries the
+    /// deletable family): deleted_at/deleted_by stamped, row physically
+    /// present, query planes filter it out. Version is the optimistic
+    /// guard exactly like update.
+    pub async fn delete(&self, uuid: &str, version: i64) -> ServiceResult<Value> {
+        let mut payload = OrderedObject::new();
+        payload.insert("uuid", Value::string(uuid));
+        payload.insert("version", Value::Number(version as f64));
+        let wmeta = crate::executor::write_meta_from_entity(self.entity);
+        let row = crate::executor::execute_delete(self.client, &wmeta, &payload, &self.actor_token)
+            .await
+            .map_err(dal_to_service)?;
+        Ok(shape_row_dto(&row))
+    }
 }

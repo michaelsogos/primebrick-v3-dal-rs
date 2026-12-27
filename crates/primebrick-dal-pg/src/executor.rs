@@ -674,7 +674,7 @@ impl ToSql for JsonbText {
 /// inferred PG type exactly; NULLs carry their type through typed Options.
 /// The version-slot divergence (meta int8-flavor, physical int4) is pinned by
 /// the caller passing the physical spelling — see execute_update.
-pub fn bind_typed(value: &Value, pg_type: &str) -> Result<Box<dyn ToSql + Sync>, String> {
+pub fn bind_typed(value: &Value, pg_type: &str) -> Result<Box<dyn ToSql + Sync + Send>, String> {
     let base = pg_type
         .split('(')
         .next()
@@ -784,7 +784,7 @@ fn as_f64(value: &Value) -> Result<Option<f64>, String> {
     }
 }
 
-fn param_refs(params: &[Box<dyn ToSql + Sync>]) -> Vec<&(dyn ToSql + Sync)> {
+fn param_refs(params: &[Box<dyn ToSql + Sync + Send>]) -> Vec<&(dyn ToSql + Sync)> {
     params
         .iter()
         .map(|b| b.as_ref() as &(dyn ToSql + Sync))
@@ -831,7 +831,7 @@ pub async fn write_audit_row(
     }
     let mut cols: Vec<String> = Vec::new();
     let mut params_sql: Vec<String> = Vec::new();
-    let mut vals: Vec<Box<dyn ToSql + Sync>> = Vec::new();
+    let mut vals: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
 
     // positional slots are assigned in push order — the reference layout:
     // entity_id?, entity_uuid, action, changed_at inline, changed_by,
@@ -991,7 +991,7 @@ async fn execute_add_inner(
 
     let mut cols_sql: Vec<String> = Vec::new();
     let mut params_sql: Vec<String> = Vec::new();
-    let mut vals: Vec<Box<dyn ToSql + Sync>> = Vec::new();
+    let mut vals: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
     let mut attempted: BTreeMap<String, (usize, String)> = BTreeMap::new();
 
     for k in &keys {
@@ -1158,7 +1158,7 @@ async fn disambiguate_zero_rows(
     expected_version: &Value,
 ) -> Result<(), DalError> {
     // conds: (column, value, pg_type) — identity fields
-    let mut vals: Vec<Box<dyn ToSql + Sync>> = Vec::new();
+    let mut vals: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
     let mut where_parts = Vec::new();
     for (k, v, ty) in conds {
         vals.push(bind_typed(v, ty).map_err(dal_plain)?);
@@ -1173,7 +1173,8 @@ async fn disambiguate_zero_rows(
     let rows = conn.query(&sql, &refs).await.map_err(pg_bare)?;
     if rows.is_empty() {
         for (k, v, ty) in conds {
-            let one: Vec<Box<dyn ToSql + Sync>> = vec![bind_typed(v, ty).map_err(dal_plain)?];
+            let one: Vec<Box<dyn ToSql + Sync + Send>> =
+                vec![bind_typed(v, ty).map_err(dal_plain)?];
             let sql2 = format!(
                 "SELECT 1 FROM {} WHERE \"{k}\" = $1 LIMIT 1",
                 meta.qualified()
@@ -1341,7 +1342,7 @@ async fn execute_update_inner(
         }
     }
 
-    let mut vals: Vec<Box<dyn ToSql + Sync>> = Vec::new();
+    let mut vals: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
     vals.push(Box::new(Some(actor.to_string()))); // $1 updated_by
     let mut slots: BTreeMap<String, usize> = BTreeMap::new();
     for k in &user_fields {
@@ -1496,7 +1497,7 @@ pub async fn execute_soft_write(
 
     let old = preselect(conn, meta, &uuid_value).await?;
 
-    let vals: Vec<Box<dyn ToSql + Sync>> = vec![
+    let vals: Vec<Box<dyn ToSql + Sync + Send>> = vec![
         Box::new(Some(actor.to_string())), // $1 deleted_by
         Box::new(Some(actor.to_string())), // $2 updated_by
         bind_typed(&uuid_value, "uuid").map_err(dal_plain)?, // $3
@@ -1678,7 +1679,7 @@ pub struct ReadSort {
 fn render_filters(
     meta: &WriteEntityMeta,
     filters: &[ReadFilter],
-    vals: &mut Vec<Box<dyn ToSql + Sync>>,
+    vals: &mut Vec<Box<dyn ToSql + Sync + Send>>,
 ) -> Result<Option<String>, DalError> {
     if filters.is_empty() {
         return Ok(None);
@@ -1742,8 +1743,8 @@ fn build_read_select(
     offset: Option<i64>,
     include_total_window: bool,
     exists: bool,
-) -> Result<(String, Vec<Box<dyn ToSql + Sync>>), DalError> {
-    let mut vals: Vec<Box<dyn ToSql + Sync>> = Vec::new();
+) -> Result<(String, Vec<Box<dyn ToSql + Sync + Send>>), DalError> {
+    let mut vals: Vec<Box<dyn ToSql + Sync + Send>> = Vec::new();
     let mut where_parts: Vec<String> = Vec::new();
     if let Some(scope) = deleted_scope(meta, deleted_records) {
         where_parts.push(scope);
