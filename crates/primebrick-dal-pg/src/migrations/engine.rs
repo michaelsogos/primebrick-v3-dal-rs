@@ -151,7 +151,7 @@ fn scan_translation_inserts(raw: &str) -> Vec<(String, String, usize)> {
     let mut i = 0;
     while i < b.len() {
         // find INSERT at a word boundary
-        if lower[i..].starts_with("insert")
+        if b[i..].starts_with(b"insert")
             && (i == 0 || !b[i - 1].is_ascii_alphanumeric() && b[i - 1] != b'_')
         {
             let mut j = i + 6;
@@ -171,7 +171,7 @@ fn scan_translation_inserts(raw: &str) -> Vec<(String, String, usize)> {
                 continue;
             }
             j = skip_ws(j);
-            if !lower[j..].starts_with("into") {
+            if !b[j..].starts_with(b"into") {
                 i += 1;
                 continue;
             }
@@ -207,7 +207,7 @@ fn scan_translation_inserts(raw: &str) -> Vec<(String, String, usize)> {
             if j < b.len() && b[j] == b'"' {
                 j += 1;
             }
-            if !lower[j..].starts_with("translations") {
+            if !b[j..].starts_with(b"translations") {
                 i += 1;
                 continue;
             }
@@ -232,7 +232,7 @@ fn scan_translation_inserts(raw: &str) -> Vec<(String, String, usize)> {
             let cols = raw[cs..j].to_string();
             j += 1;
             j = skip_ws(j);
-            if !lower[j..].starts_with("values") {
+            if !b[j..].starts_with(b"values") {
                 i += 1;
                 continue;
             }
@@ -371,7 +371,7 @@ pub fn assert_translation_key_grammar(f: &PatchFile) -> Result<(), String> {
     let b = lower.as_bytes();
     let mut i = 0;
     while i < b.len() {
-        if lower[i..].starts_with("update")
+        if b[i..].starts_with(b"update")
             && (i == 0 || !b[i - 1].is_ascii_alphanumeric() && b[i - 1] != b'_')
         {
             let mut j = i + 6;
@@ -411,7 +411,7 @@ pub fn assert_translation_key_grammar(f: &PatchFile) -> Result<(), String> {
             if j < b.len() && b[j] == b'"' {
                 j += 1;
             }
-            if !lower[j..].starts_with("translations") {
+            if !b[j..].starts_with(b"translations") {
                 i += 1;
                 continue;
             }
@@ -496,7 +496,7 @@ fn scan_seed_targets(raw: &str) -> Vec<(String, String)> {
         Some(w)
     }
     while i < b.len() {
-        if lower[i..].starts_with("insert")
+        if b[i..].starts_with(b"insert")
             && (i == 0 || !b[i - 1].is_ascii_alphanumeric() && b[i - 1] != b'_')
         {
             let mut j = i + 6;
@@ -509,7 +509,7 @@ fn scan_seed_targets(raw: &str) -> Vec<(String, String)> {
                 continue;
             }
             j = skip_ws(j);
-            if !lower[j..].starts_with("into") {
+            if !b[j..].starts_with(b"into") {
                 i += 1;
                 continue;
             }
