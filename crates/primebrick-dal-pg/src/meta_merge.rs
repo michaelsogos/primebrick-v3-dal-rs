@@ -543,7 +543,8 @@ pub fn with_column_constraints(meta: &Value, entity: &EntityMeta) -> Result<Valu
                             ),
                         ));
                     }
-                } else if str_of(src.get("format")) == Some("sequence") || src.get("seq").is_some() {
+                } else if str_of(src.get("format")) == Some("sequence") || src.get("seq").is_some()
+                {
                     return Err(merge_error(
                         cls,
                         format!(
