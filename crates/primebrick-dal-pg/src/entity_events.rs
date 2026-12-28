@@ -144,6 +144,10 @@ pub struct EntityService<'a> {
     conn: &'a tokio_postgres::Client,
     meta: &'a WriteEntityMeta,
     actor: String,
+    /// FLE custody port — the emission-capable layer is exactly where the
+    /// reference threads it: writes seal through it, oblivion events ride
+    /// the same wrapper. None = entity never declares secured columns.
+    pub fle_custody: Option<&'a dyn crate::field_write_path::FieldKeyCustody>,
     event_port: Option<&'a dyn EntityEventPort>,
     entity_api_name: String,
 }
@@ -162,7 +166,18 @@ impl<'a> EntityService<'a> {
             actor: actor.to_string(),
             event_port,
             entity_api_name: entity_api_name.to_string(),
+            fle_custody: None,
         }
+    }
+
+    /// Chainable custody injection — mirror of the reference kwarg default
+    /// None: entities without secured columns never pay nor name it.
+    pub fn with_fle_custody(
+        mut self,
+        custody: Option<&'a dyn crate::field_write_path::FieldKeyCustody>,
+    ) -> Self {
+        self.fle_custody = custody;
+        self
     }
 
     /// The full internal row — surrogate id included — by uuid, in physical
@@ -228,7 +243,8 @@ impl<'a> EntityService<'a> {
     }
 
     pub async fn create(&self, payload: &OrderedObject) -> Result<OrderedObject, DalError> {
-        let result = execute_add(self.conn, self.meta, payload, &self.actor).await?;
+        let result =
+            execute_add(self.conn, self.meta, payload, &self.actor, self.fle_custody).await?;
         let uuid_value = result
             .get("uuid")
             .and_then(|v| v.as_str())
@@ -268,7 +284,14 @@ impl<'a> EntityService<'a> {
         let before = self.fetch_full_row(uuid_value).await?;
         let mut full_payload = payload.clone();
         full_payload.insert("uuid", Value::string(uuid_value));
-        let result = execute_update(self.conn, self.meta, &full_payload, &self.actor).await?;
+        let result = execute_update(
+            self.conn,
+            self.meta,
+            &full_payload,
+            &self.actor,
+            self.fle_custody,
+        )
+        .await?;
         let after = self.fetch_full_row(uuid_value).await?;
         let draft = self.build_change_draft("update", uuid_value, &before, &after);
         self.emit(&draft).await;
