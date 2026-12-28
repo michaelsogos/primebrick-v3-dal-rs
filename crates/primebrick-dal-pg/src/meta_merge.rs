@@ -16,6 +16,7 @@ use primebrick_core::{OrderedObject, Value};
 
 use crate::executor::DalError;
 use crate::meta::{ColumnMeta, EntityMeta};
+use crate::meta_derivation::sequence_bound_uuid;
 
 /// Props the entity class owns — authored restatement is drift (throws).
 const DERIVED_PROPS: [&str; 3] = ["nullable", "max_length", "pg_type"];
@@ -393,6 +394,23 @@ pub fn with_column_constraints(meta: &Value, entity: &EntityMeta) -> Result<Valu
                 );
             }
         }
+        // Seq-bound: `format` + `seq.uuid`/`seq.name` are class facts — the
+        // authored surface half (modes/default_mode/allow_create) merges
+        // under the derived bound identity. The resolution mirrors the write
+        // path: name `<table>.<field>`, uuid deterministic before the catalog
+        // row exists (column-constraints.ts:185-194).
+        if phys.sequence.is_some() {
+            let bound_name = format!("{}.{}", entity.table, phys.name);
+            col.insert("format", Value::string("sequence"));
+            col.insert("system_generated", Value::Bool(true));
+            let mut seq_out = match col.get("seq").and_then(Value::as_object) {
+                Some(existing) => existing.clone(),
+                None => OrderedObject::new(),
+            };
+            seq_out.insert("uuid", Value::string(sequence_bound_uuid(&bound_name)));
+            seq_out.insert("name", Value::string(bound_name));
+            col.insert("seq", Value::Object(seq_out));
+        }
         // @FieldSecured — served secured/hot/personal_data are class facts:
         // derived here, never authorable (dal-py meta_merge.py L186-195).
         if phys.field_secured {
@@ -495,6 +513,46 @@ pub fn with_column_constraints(meta: &Value, entity: &EntityMeta) -> Result<Valu
                         ),
                     ));
                 }
+                // @SequenceField — the binding is a class fact like ref/type:
+                // `format:"sequence"` and seq.uuid/seq.name are DERIVED (the
+                // entity owns them). The surface-config half (seq.modes/
+                // default_mode/allow_create) stays authorable — placement
+                // config, not binding (column-constraints.ts:683-705).
+                if phys.sequence.is_some() {
+                    if src.get("format").is_some() {
+                        return Err(merge_error(
+                            cls,
+                            format!(
+                                "column \"{key}\" authors format on a @SequenceField column — \
+                                 the binding derives format:\"sequence\"; drop the authored value"
+                            ),
+                        ));
+                    }
+                    let authored_seq = src.get("seq").and_then(Value::as_object);
+                    let identity_authored = match authored_seq {
+                        Some(seq) => seq.get("uuid").is_some() || seq.get("name").is_some(),
+                        None => false,
+                    };
+                    if identity_authored {
+                        let bound_name = format!("{}.{}", entity.table, phys.name);
+                        return Err(merge_error(
+                            cls,
+                            format!(
+                                "column \"{key}\" authors seq.uuid/seq.name — \
+                                 the binding derives them (\"{bound_name}\"); only seq.modes/default_mode/allow_create are authorable"
+                            ),
+                        ));
+                    }
+                } else if str_of(src.get("format")) == Some("sequence") || src.get("seq").is_some()
+                {
+                    return Err(merge_error(
+                        cls,
+                        format!(
+                            "column \"{key}\" authors a sequence contract without @SequenceField on the entity class — \
+                             the class owns the binding"
+                        ),
+                    ));
+                }
                 if key == "id" && Some(key.as_str()) != uid.as_deref() {
                     return Err(merge_error(
                         cls,
@@ -521,6 +579,18 @@ pub fn with_column_constraints(meta: &Value, entity: &EntityMeta) -> Result<Valu
                 // anti-restatement + flag defaulting — type-aware derived defaults
                 let phys_norm = normalize_pg_type(phys.pg_type);
                 let col_type = str_of(src.get("type")).map(str::to_string);
+                // system_generated is derived from the entity class
+                // (@SequenceField binding) — never declared by hand
+                // (column-constraints.ts:325-332).
+                if src.get("system_generated").is_some() {
+                    return Err(merge_error(
+                        cls,
+                        format!(
+                            "column \"{key}\" authors system_generated — \
+                             the flag is derived from the entity class (@SequenceField binding); never declared by hand"
+                        ),
+                    ));
+                }
                 // FLE class facts are derived, never authored — hand-authoring
                 // them is drift (dal-py meta_merge.py piece 3.5).
                 if src.get("secured").is_some()
