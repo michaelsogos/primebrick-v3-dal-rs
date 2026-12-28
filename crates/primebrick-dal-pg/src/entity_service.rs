@@ -121,7 +121,7 @@ impl ServiceError {
             js_name: "FleSecuredQueryError",
             code: "FLE_SECURED_QUERY",
             message: format!(
-                "{where_} references secured column '{sql_name}' — secured columns are never SQL-queryable                  (the RAM query index is the only query plane); refusing the query instead of silently lying"
+                "{where_} references secured column '{sql_name}' — secured columns are never SQL-queryable (the RAM query index is the only query plane); refusing the query instead of silently lying"
             ),
         }
     }
@@ -574,7 +574,7 @@ impl<'a> EntityService<'a> {
             Some(c) => c.clone(),
             None => {
                 return Err(ServiceError::internal(format!(
-                    "FLE query-plane: {} carries hot secured columns but no custody port is configured                      — the RAM index cannot warm",
+                    "FLE query-plane: {} carries hot secured columns but no custody port is configured — the RAM index cannot warm",
                     self.entity.entity_class
                 )));
             }

@@ -612,21 +612,27 @@ impl RamQueryIndex {
             let bv = &b.1;
             let a_null = matches!(av, Value::Null);
             let b_null = matches!(bv, Value::Null);
-            let cmp = if a_null && b_null {
-                Ordering::Equal
-            } else if a_null {
-                if asc {
+            // null placement is direction-aware and FINAL — the desc reversal
+            // below applies to the VALUE comparison only, exactly like the
+            // reference's early returns (ram-index.ts comparator).
+            if a_null && b_null {
+                return Ordering::Equal;
+            }
+            if a_null {
+                return if asc {
                     Ordering::Greater
                 } else {
                     Ordering::Less
-                }
-            } else if b_null {
-                if asc {
+                };
+            }
+            if b_null {
+                return if asc {
                     Ordering::Less
                 } else {
                     Ordering::Greater
-                }
-            } else if numeric {
+                };
+            }
+            let cmp = if numeric {
                 match (value_as_f64(av), value_as_f64(bv)) {
                     (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(Ordering::Equal),
                     _ => Ordering::Equal,
