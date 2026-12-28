@@ -18,7 +18,8 @@ use primebrick_core::{OrderedObject, Value};
 
 use crate::meta::EntityMeta;
 use crate::query_plane::{
-    FilterExpr, TEXTLIKE_PG_TYPES, build_select, fv, group, normalize_pg_type, quote_ident, raw,
+    FilterExpr, ParamWriter, TEXTLIKE_PG_TYPES, build_select, fv, group, normalize_pg_type,
+    quote_ident, raw, render_where,
 };
 
 pub const PAGE_SIZE_MAX: i64 = 250;
@@ -1397,5 +1398,70 @@ impl<'a> EntityService<'a> {
             .await
             .map_err(dal_to_service)?;
         Ok(shape_row_dto(&row))
+    }
+
+    /// `checkExists` — wire-shaped unique probe backing the derived
+    /// `GET check-exists` route: conditions arrive as list filters
+    /// (`{field, op, value}` — already group-validated upstream by the sdk
+    /// route), translate through the SAME list-filter machinery and probe
+    /// `SELECT EXISTS` alive-by-default. Never a count, never a row.
+    /// Mirror of entity-service.ts checkExists — plaintext perimeter only:
+    /// the rust lane carries no secured columns yet, so the RAM-index
+    /// branch of the reference has no operand here (scope note, never
+    /// silent absence: the first secured column landing in the lane must
+    /// extend this probe, not rediscover it).
+    pub async fn check_exists(&self, conditions: &Value) -> ServiceResult<Value> {
+        let conds = match conditions {
+            Value::Array(arr) if !arr.is_empty() => arr.clone(),
+            _ => {
+                return Err(ServiceError::validation(
+                    "checkExists requires at least one filter condition — the upstream route validates group membership".to_string(),
+                ))
+            }
+        };
+        let mut filters: Vec<FilterExpr> = Vec::new();
+        if let Some(translated) = self.translate_filters(&conds, "AND")? {
+            filters.extend(translated);
+        }
+        if filters.is_empty() {
+            return Err(ServiceError::validation(
+                "checkExists requires at least one filter condition — the upstream route validates group membership".to_string(),
+            ));
+        }
+        let has_deleted_at = self
+            .entity
+            .columns
+            .iter()
+            .any(|c| matches!(c.deletable, Some("deleted_at")));
+        let base_ref = self.entity_qualified();
+        let pg_type_of = |key: &str| self.pg_type_of(key);
+        let mut w = ParamWriter::new();
+        let where_parts = render_where(
+            &filters,
+            "EXCLUDED",
+            has_deleted_at,
+            &mut w,
+            &pg_type_of,
+            &base_ref,
+        )
+        .map_err(ServiceError::internal)?;
+        let where_sql = if where_parts.is_empty() {
+            String::new()
+        } else {
+            let multi = where_parts.len() > 1;
+            let clauses: Vec<String> = where_parts
+                .iter()
+                .map(|c| if multi { format!("({c})") } else { c.clone() })
+                .collect();
+            format!(" WHERE {}", clauses.join(" AND "))
+        };
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM {base_ref}{where_sql}) AS \"exists\"");
+        let rows = self.run_select(&sql, &w.params).await?;
+        let exists = rows
+            .first()
+            .and_then(Value::as_object)
+            .and_then(|o| o.get("exists"))
+            .is_some_and(|v| matches!(v, Value::Bool(true)));
+        Ok(Value::Bool(exists))
     }
 }
