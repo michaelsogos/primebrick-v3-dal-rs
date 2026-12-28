@@ -112,6 +112,19 @@ impl ServiceError {
             message,
         }
     }
+    /// Query-oracle enforcement (mirror of query-builder.ts piece 5/8): a
+    /// filter/sort reaching the SQL plane on a secured column can never work
+    /// (random-iv ciphertext) and MUST fail fast typed — never the raw
+    /// missing-column SQL error, never a silent wrong answer.
+    pub fn fle_secured_query(where_: &str, sql_name: &str) -> Self {
+        ServiceError {
+            js_name: "FleSecuredQueryError",
+            code: "FLE_SECURED_QUERY",
+            message: format!(
+                "{where_} references secured column '{sql_name}' — secured columns are never SQL-queryable                  (the RAM query index is the only query plane); refusing the query instead of silently lying"
+            ),
+        }
+    }
 }
 
 pub type ServiceResult<T> = Result<T, ServiceError>;
@@ -120,6 +133,50 @@ pub type ServiceResult<T> = Result<T, ServiceError>;
 /// arrays of strings render `["a", "b"]` exactly like the reference.
 pub fn ext_json_small(value: &Value) -> String {
     primebrick_core::ext_json_stringify(value, None)
+}
+
+/// SQL-plane substring wrapping parity: LIKE/ILIKE string values without
+/// `%` are wrapped as `%value%` by the SQL filter translation — the index
+/// evaluation applies the identical wrapping so the two planes answer
+/// the same question.
+fn wrap_substring_like(op: &str, value: &Value) -> Value {
+    let upper = op.to_uppercase();
+    if (upper == "ILIKE" || upper == "LIKE")
+        && let Some(s) = value.as_str()
+        && !s.contains('%')
+    {
+        return Value::string(format!("%{s}%"));
+    }
+    value.clone()
+}
+
+/// JS-Set-ordered combination — insertion order preserved: AND intersects in
+/// first-set order, OR unions in concatenation order, exactly like the reference.
+fn combine_uuid_sets(sets: &[Vec<String>], connector: &str) -> Vec<String> {
+    if sets.is_empty() {
+        return Vec::new();
+    }
+    if connector.eq_ignore_ascii_case("OR") {
+        let mut out: Vec<String> = Vec::new();
+        let mut seen = HashSet::new();
+        for s in sets {
+            for u in s {
+                if seen.insert(u.clone()) {
+                    out.push(u.clone());
+                }
+            }
+        }
+        return out;
+    }
+    let mut out: Vec<String> = sets[0].clone();
+    for s in &sets[1..] {
+        let members: HashSet<&String> = s.iter().collect();
+        out.retain(|u| members.contains(u));
+    }
+    // AND dedupes preserving first-set order exactly like the python dict vessel.
+    let mut seen = HashSet::new();
+    out.retain(|u| seen.insert(u.clone()));
+    out
 }
 
 /// entity-service.ts buildIlikeNeedle — byte-faithful port:
@@ -245,7 +302,15 @@ pub struct EntityService<'a> {
     /// FLE custody port — injected at construction when the entity declares
     /// secured columns; writes fail closed without it, reads throw on
     /// ciphertext — ciphertext never travels the wire unopened.
-    fle_custody: Option<&'a dyn crate::field_write_path::FieldKeyCustody>,
+    // Arc-shared: the RAM query index registry is process-global and
+    // outlives any service instance — custody ownership must be shareable.
+    // Write-path entry points keep the borrowed shape (they never touch the
+    // registry); only the query-plane service upgrades.
+    fle_custody: Option<std::sync::Arc<dyn crate::field_write_path::FieldKeyCustody>>,
+    /// RAM query index keys (piece 6 ratified, W-FLE.5) — hot secured columns
+    /// carry query power: the ONLY query plane ciphertext has. The index
+    /// itself is process-global (registry), lazy-warmed at first touch.
+    hot_secured_keys: HashSet<String>,
 }
 
 /// Audit ACTOR columns (`*_by`) — the lazy-ref contract applies to these
@@ -361,6 +426,12 @@ impl<'a> EntityService<'a> {
                 actor_columns.push(c.name.to_string());
             }
         }
+        let mut hot_secured_keys = HashSet::new();
+        for c in entity.columns {
+            if c.field_secured && c.secured_hot {
+                hot_secured_keys.insert(c.name.to_string());
+            }
+        }
         Ok(EntityService {
             client,
             entity,
@@ -371,6 +442,7 @@ impl<'a> EntityService<'a> {
             sortable,
             actor_columns,
             fle_custody: None,
+            hot_secured_keys,
         })
     }
 
@@ -378,7 +450,7 @@ impl<'a> EntityService<'a> {
     /// None: entities without secured columns never pay nor name it.
     pub fn with_fle_custody(
         mut self,
-        custody: Option<&'a dyn crate::field_write_path::FieldKeyCustody>,
+        custody: Option<std::sync::Arc<dyn crate::field_write_path::FieldKeyCustody>>,
     ) -> Self {
         self.fle_custody = custody;
         self
@@ -486,6 +558,60 @@ impl<'a> EntityService<'a> {
             .iter()
             .find(|c| c.name == key)
             .map(|c| c.pg_type.to_string())
+    }
+
+    /// The ONE construction path (mirror of entity-service.ts ensureRamIndex) —
+    /// whoever touches first constructs, the process-local registry reuses.
+    /// Completeness invariant by construction: pre-warm writes ride the scan,
+    /// post-warm writes ride the write-through.
+    fn ensure_ram_index(&self) -> ServiceResult<std::sync::Arc<crate::ram_index::RamQueryIndex>> {
+        if let Some(existing) =
+            crate::ram_index::ram_index_for(self.entity.schema, self.entity.table)
+        {
+            return Ok(existing);
+        }
+        let custody = match &self.fle_custody {
+            Some(c) => c.clone(),
+            None => {
+                return Err(ServiceError::internal(format!(
+                    "FLE query-plane: {} carries hot secured columns but no custody port is configured                      — the RAM index cannot warm",
+                    self.entity.entity_class
+                )));
+            }
+        };
+        let columns: Vec<crate::ram_index::RamColumn> = self
+            .entity
+            .columns
+            .iter()
+            .filter(|c| self.hot_secured_keys.contains(c.name))
+            .map(|c| {
+                let norm = crate::query_plane::normalize_pg_type(c.pg_type);
+                crate::ram_index::RamColumn {
+                    property_key: c.name.to_string(),
+                    sql_name: c.name.to_string(),
+                    // process-lifetime by design — see RamColumn.pg_type: the
+                    // registry is immortal, these few normalized bytes leak once
+                    // per hot column per process and never grow.
+                    pg_type: if norm.is_empty() {
+                        None
+                    } else {
+                        Some(Box::leak(norm.into_boxed_str()) as &'static str)
+                    },
+                }
+            })
+            .collect();
+        let entity_api_name = self
+            .meta
+            .as_object()
+            .and_then(|m| m.get("entity"))
+            .and_then(Value::as_str);
+        Ok(crate::ram_index::ram_index_ensure(
+            self.entity.schema,
+            self.entity.table,
+            columns,
+            crate::ram_index::RamPorts { custody },
+            entity_api_name,
+        ))
     }
 }
 
@@ -676,7 +802,7 @@ impl<'a> EntityService<'a> {
 
     // ── search — entity-service.ts buildListFilters search branch ──────────
 
-    fn build_search_filter(
+    async fn build_search_filter(
         &self,
         q: &Value,
         ref_shape: Option<&RefDisplayShape>,
@@ -766,6 +892,7 @@ impl<'a> EntityService<'a> {
         let looks_like_uuid = is_uuid_wire(&search_text);
         let base_ref = self.entity_qualified();
         let mut ors = Vec::new();
+        let mut secured_search_keys: Vec<String> = Vec::new();
         for f in &fields {
             if !allowed.contains(f) {
                 continue;
@@ -815,10 +942,48 @@ impl<'a> EntityService<'a> {
                     continue;
                 }
             }
+            if self.hot_secured_keys.contains(f) {
+                // RAM query index plane (piece 6): the ciphertext can never be
+                // ILIKE'd in SQL — the secured branches leave the SQL OR-group
+                // and evaluate in RAM; their matches re-enter as ONE uuid-IN
+                // branch inside the same OR, so cross-plane semantics stay a
+                // plain union — exact SQL truth, never an approximation.
+                secured_search_keys.push(f.clone());
+                continue;
+            }
             ors.push(fv(f, "ILIKE", Value::string(&needle), "OR"));
+        }
+        if !secured_search_keys.is_empty() {
+            let index = self.ensure_ram_index()?;
+            let mut union: Vec<String> = Vec::new();
+            let mut seen = HashSet::new();
+            for key in &secured_search_keys {
+                for u in index
+                    .evaluate(self.client, key, "ILIKE", &Value::string(&needle))
+                    .await
+                    .map_err(dal_to_service)?
+                {
+                    if seen.insert(u.clone()) {
+                        union.push(u);
+                    }
+                }
+            }
+            if !union.is_empty() {
+                ors.push(fv(
+                    "uuid",
+                    "IN",
+                    Value::Array(union.iter().map(|u| Value::string(u.clone())).collect()),
+                    "OR",
+                ));
+            }
         }
         if !ors.is_empty() {
             return Ok(Some(group(ors, "OR")));
+        }
+        if !secured_search_keys.is_empty() {
+            // scope entirely secured + zero matches — the honest empty answer,
+            // never an unfiltered match-all
+            return Ok(Some(group(vec![raw("1", "=", "0")], "AND")));
         }
         Ok(None)
     }
@@ -1096,7 +1261,7 @@ impl<'a> EntityService<'a> {
             self.entity.schema,
             &mut objs,
             &secured_keys,
-            self.fle_custody,
+            self.fle_custody.as_deref(),
             self.client,
         )
         .await
@@ -1160,6 +1325,19 @@ impl<'a> EntityService<'a> {
             "DESC"
         };
         self.assert_sortable_key(&sort_key)?;
+        // FLE query-oracle (W-FLE.4, refined W-FLE.5 — mirror of the reference
+        // extraction): a COLD secured sort key fails fast typed HERE — never the
+        // raw missing-column SQL error. A HOT key leaves the SQL plane entirely:
+        // the RAM sort plane below answers it (piece 6 ratified).
+        if self
+            .entity
+            .columns
+            .iter()
+            .any(|c| c.field_secured && c.name == sort_key.as_str())
+            && !self.hot_secured_keys.contains(&sort_key)
+        {
+            return Err(ServiceError::fle_secured_query("sort", &sort_key));
+        }
 
         // ONE per-request ref-join resolution (RS-W39 — mirror of the
         // reference joinsFor() rebuilt per request): search, sort, shape all
@@ -1167,19 +1345,91 @@ impl<'a> EntityService<'a> {
         let ref_shape = self.ref_display_shape();
 
         let mut filters: Vec<FilterExpr> = Vec::new();
-        if let Some(search_filter) = self.build_search_filter(q, Some(&ref_shape))? {
+        if let Some(search_filter) = self.build_search_filter(q, Some(&ref_shape)).await? {
             filters.push(search_filter);
         }
         if let Some(Value::Array(conds)) = q.as_object().and_then(|o| o.get("filters"))
             && !conds.is_empty()
         {
+            // RAM query index plane (piece 6): evaluate every hot-secured
+            // condition in RAM with SQL-operator fidelity, combine per the group
+            // connector, and inject the result as ONE synthetic `uuid IN`
+            // condition INSIDE the single translation — connector composition
+            // stays in the one chokepoint, exact by construction.
             let connector = q
                 .as_object()
                 .and_then(|o| o.get("connector"))
                 .and_then(Value::as_str)
                 .unwrap_or("AND");
-            if let Some(translated) = self.translate_filters(conds, connector)? {
-                filters.extend(translated);
+            let mut secured_conds: Vec<&Value> = Vec::new();
+            let mut plain_conds: Vec<Value> = Vec::new();
+            for c in conds {
+                let field = c
+                    .as_object()
+                    .and_then(|o| o.get("field"))
+                    .and_then(Value::as_str);
+                match field {
+                    Some(f) if self.hot_secured_keys.contains(f) => secured_conds.push(c),
+                    _ => plain_conds.push(c.clone()),
+                }
+            }
+            let mut impossible_secured = false;
+            let mut synthetic_uuid_cond: Option<Value> = None;
+            if !secured_conds.is_empty() {
+                let index = self.ensure_ram_index()?;
+                let connector_upper = connector.to_uppercase();
+                let mut sets: Vec<Vec<String>> = Vec::new();
+                for c in &secured_conds {
+                    let obj = c.as_object();
+                    let field = obj
+                        .and_then(|o| o.get("field"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let op = obj
+                        .and_then(|o| o.get("op"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let value = obj
+                        .and_then(|o| o.get("value"))
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let wrapped = wrap_substring_like(op, &value);
+                    sets.push(
+                        index
+                            .evaluate(self.client, field, op, &wrapped)
+                            .await
+                            .map_err(dal_to_service)?,
+                    );
+                }
+                let combined = combine_uuid_sets(&sets, &connector_upper);
+                if !combined.is_empty() {
+                    synthetic_uuid_cond = Some(Value::object([
+                        ("field".to_string(), Value::string("uuid")),
+                        ("op".to_string(), Value::string("IN")),
+                        (
+                            "value".to_string(),
+                            Value::Array(
+                                combined.iter().map(|u| Value::string(u.clone())).collect(),
+                            ),
+                        ),
+                    ]));
+                } else if connector_upper != "OR" {
+                    impossible_secured = true; // AND with empty secured intersection — the honest empty answer
+                }
+            }
+            if impossible_secured {
+                filters.push(group(vec![raw("1", "=", "0")], "AND"));
+            } else {
+                let mut conditions = plain_conds;
+                if let Some(synth) = synthetic_uuid_cond {
+                    conditions.push(synth);
+                }
+                if !conditions.is_empty() {
+                    let cond_refs: Vec<Value> = conditions;
+                    if let Some(translated) = self.translate_filters(&cond_refs, connector)? {
+                        filters.extend(translated);
+                    }
+                }
             }
         }
 
@@ -1209,6 +1459,101 @@ impl<'a> EntityService<'a> {
             .any(|c| matches!(c.deletable, Some("deleted_at")));
 
         let pg_type_of = |key: &str| self.pg_type_of(key);
+
+        // ── RAM index plane: secured sort keys (piece 6) ─────────────────
+        // SQL can never order ciphertext — when the sort key is a hot secured
+        // column the ordering comes from the index. Execution: the SQL plane
+        // narrows the rows (uuid-IN injections + plaintext predicates +
+        // deleted composition, no pagination, no ORDER BY), the index orders
+        // the survivors, the page slices in memory. Decrypt stays page-bounded
+        // (piece 5) — only the sliced rows open.
+        if self.hot_secured_keys.contains(&sort_key) {
+            let index = self.ensure_ram_index()?;
+            let empty_sorting: Vec<(String, String)> = Vec::new();
+            let (sql, params) = build_select(
+                &base_ref,
+                &projections,
+                &joins,
+                &filters,
+                &deleted_mode,
+                has_deleted_at,
+                &empty_sorting,
+                None,
+                0,
+                false,
+                &pg_type_of,
+            )
+            .map_err(ServiceError::internal)?;
+            let mut all_rows = self.run_select(&sql, &params).await?;
+            let mut survivors: HashSet<String> = HashSet::new();
+            for r in &all_rows {
+                if let Some(u) = r
+                    .as_object()
+                    .and_then(|o| o.get("uuid"))
+                    .and_then(Value::as_str)
+                {
+                    survivors.insert(u.to_string());
+                }
+            }
+            let ordered_uuids = index
+                .sort_uuids(self.client, &sort_key, sort_dir, Some(&survivors))
+                .await
+                .map_err(dal_to_service)?;
+            let mut position: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            for (i, u) in ordered_uuids.iter().enumerate() {
+                position.insert(u.clone(), i);
+            }
+            let maxint = 9007199254740991usize; // Number.MAX_SAFE_INTEGER — the missing-position sentinel
+            all_rows.sort_by(|a, b| {
+                let pa = a
+                    .as_object()
+                    .and_then(|o| o.get("uuid"))
+                    .and_then(Value::as_str)
+                    .and_then(|u| position.get(u).copied())
+                    .unwrap_or(maxint);
+                let pb = b
+                    .as_object()
+                    .and_then(|o| o.get("uuid"))
+                    .and_then(Value::as_str)
+                    .and_then(|u| position.get(u).copied())
+                    .unwrap_or(maxint);
+                pa.cmp(&pb)
+            });
+            let total = all_rows.len() as i64;
+            let start = ((page - 1) * page_size) as usize;
+            let end = (start + page_size as usize).min(all_rows.len());
+            let mut page_rows: Vec<Value> = if start >= all_rows.len() {
+                Vec::new()
+            } else {
+                all_rows[start..end].to_vec()
+            };
+            if page_rows.is_empty() && page > 1 && total > 0 {
+                let last_page = (total + page_size - 1) / page_size;
+                return Err(ServiceError::page_out_of_range(format!(
+                    "Invalid page {page} — {total} record(s) fit {last_page} page(s)"
+                )));
+            }
+            // FLE decrypt edge — page-bounded exactly like the reference:
+            // only the sliced rows open (piece 5), ciphertext never crosses.
+            self.open_secured_edge(&mut page_rows).await?;
+            let mut out_rows = Vec::new();
+            for row in page_rows {
+                if let Value::Object(obj) = row {
+                    let mut shaped = OrderedObject::new();
+                    for (k, v) in obj.iter() {
+                        shaped.insert(k, to_dto_value(v));
+                    }
+                    out_rows.push(Value::Object(shaped));
+                }
+            }
+            let mut out = OrderedObject::new();
+            out.insert("rows", Value::Array(out_rows));
+            out.insert("page", Value::Number(page as f64));
+            out.insert("page_size", Value::Number(page_size as f64));
+            out.insert("total", Value::bigint(total));
+            return Ok(Value::Object(out));
+        }
 
         // one composed-and-executed page — build_select re-renders per call
         // exactly like the reference closure (cheap, deterministic); only
@@ -1498,7 +1843,7 @@ impl<'a> EntityService<'a> {
             &wmeta,
             &payload,
             &self.actor_token,
-            self.fle_custody,
+            self.fle_custody.as_deref(),
         )
         .await
         .map_err(dal_to_service)?;
@@ -1519,7 +1864,7 @@ impl<'a> EntityService<'a> {
             &wmeta,
             &payload,
             &self.actor_token,
-            self.fle_custody,
+            self.fle_custody.as_deref(),
         )
         .await
         .map_err(dal_to_service)?;
