@@ -1198,6 +1198,27 @@ async fn execute_add_inner(
         )?;
         crate::field_write_path::write_ext_row(conn, &meta.schema, &meta.table, subject, &sealed)
             .await?;
+        // RAM query index write-through (piece 6): the plaintext of the hot
+        // columns is already in hand at seal time — zero extra decrypt, same
+        // operation. Eager by design: phantom entries never surface (final
+        // rows always come through SQL composition), missing entries would
+        // make queries lie. Create stamps version 1.
+        let plaintext: Vec<(String, Value)> = secured_names
+            .iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    payload.get(name.as_str()).cloned().unwrap_or(Value::Null),
+                )
+            })
+            .collect();
+        crate::ram_index::ram_index_write_through(
+            &meta.schema,
+            &meta.table,
+            subject,
+            &plaintext,
+            Some(1),
+        );
         fle_sealed = Some(sealed);
     }
 
@@ -1627,6 +1648,38 @@ async fn execute_update_inner(
         )?;
         crate::field_write_path::write_ext_row(conn, &meta.schema, &meta.table, &subject, &sealed)
             .await?;
+        // RAM query index write-through — same contract as the create path,
+        // version-stamped so out-of-order replays discard by construction.
+        let version_col = meta
+            .columns
+            .iter()
+            .find(|c| c.role == Some("version"))
+            .map(|c| c.name.as_str());
+        let stamped = version_col.and_then(|vc| raw.get(vc));
+        let stamped_i64 = stamped.and_then(|v| match v {
+            Value::BigInt(b) => i64::try_from(b).ok(),
+            Value::Number(n) => Some(*n as i64),
+            _ => None,
+        });
+        let plaintext: Vec<(String, Value)> = secured_names
+            .iter()
+            .map(|name| {
+                (
+                    name.clone(),
+                    remaining_obj
+                        .get(name.as_str())
+                        .cloned()
+                        .unwrap_or(Value::Null),
+                )
+            })
+            .collect();
+        crate::ram_index::ram_index_write_through(
+            &meta.schema,
+            &meta.table,
+            &subject,
+            &plaintext,
+            stamped_i64,
+        );
         fle_sealed = Some(sealed);
     }
 

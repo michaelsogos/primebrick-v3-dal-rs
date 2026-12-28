@@ -31,6 +31,11 @@ tokio = { version = "=1.54.2", features = ["rt", "time"] }
 # timestamptz decode/encode live against PG).
 uuid = "=1.29.3"
 bytes = "=1.12.2"
+# RS-W54 admission (plan §8.3 register, user-ratified 2026-12-28): `regex` carries
+# the LIKE-pattern evaluation of the RAM query index — same crate, same exact pin
+# already admitted in core-rs RS-W52 and sdk-rs RS-W16. Cargo compiles it once per
+# workspace and every consumer links the same artifact — zero duplication cost.
+regex = "=1.13.2"
 tokio-postgres = { version = "=0.7.19", features = ["with-uuid-1", "with-time-0_3"] }
 ed25519-dalek = { version = "=3.0.0", features = ["pkcs8", "alloc"] }
 # RS-W43 admission (plan §8.3 register): OS entropy for the primebrick-db keygen
