@@ -209,7 +209,10 @@ pub async fn write_ext_row(
     for (_, v) in sealed {
         vals.push(Box::new(v.clone()));
     }
-    let placeholders = (1..=vals.len())
+    // $1 rides the explicit ::uuid cast in the SQL text: the driver binds
+    // String as typed TEXT and PG carries no assignment cast text→uuid —
+    // psycopg passes untyped, which is why the reference never names this.
+    let placeholders_tail = (2..=vals.len())
         .map(|i| format!("${i}"))
         .collect::<Vec<_>>()
         .join(", ");
@@ -219,7 +222,7 @@ pub async fn write_ext_row(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "INSERT INTO {}.{} (entity_uuid, {col_idents}) VALUES ({placeholders}) ON CONFLICT (entity_uuid) DO UPDATE SET {update_set}",
+        "INSERT INTO {}.{} (entity_uuid, {col_idents}) VALUES ($1::uuid, {placeholders_tail}) ON CONFLICT (entity_uuid) DO UPDATE SET {update_set}",
         quote_ident(schema),
         quote_ident(&format!("{table_name}_pii")),
     );
@@ -255,7 +258,7 @@ pub async fn read_ext_row(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "SELECT {col_idents} FROM {}.{} WHERE entity_uuid = $1",
+        "SELECT {col_idents} FROM {}.{} WHERE entity_uuid = $1::uuid",
         quote_ident(schema),
         quote_ident(&format!("{table_name}_pii")),
     );
