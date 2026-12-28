@@ -166,10 +166,23 @@ pub fn write_meta_from_entity(meta: &EntityMeta) -> WriteEntityMeta {
             _ => 99,
         }
     };
+    // anonymized_at — the system-owned erasure marker (piece 7.5) is neither
+    // audit nor deletable, but the reference auto-derives it AFTER the whole
+    // decorated inventory (entity-decorators.ts:1807-1820 — append-last),
+    // so the runtime echo carries it in absolute tail position. Without the
+    // split it would land in the own group ahead of the audit columns — the
+    // declaration-order divergence the fle-erasure census measured.
+    // Byte-neutral for every non-secured entity: the marker only exists
+    // when secured columns are declared.
+    let anonymized: Vec<_> = meta
+        .columns
+        .iter()
+        .filter(|c| c.name == "anonymized_at")
+        .collect();
     let own: Vec<_> = meta
         .columns
         .iter()
-        .filter(|c| c.audit.is_none() && c.deletable.is_none())
+        .filter(|c| c.audit.is_none() && c.deletable.is_none() && c.name != "anonymized_at")
         .collect();
     let mut audit: Vec<_> = meta.columns.iter().filter(|c| c.audit.is_some()).collect();
     audit.sort_by_key(|c| audit_rank(c.audit.unwrap()));
@@ -181,7 +194,12 @@ pub fn write_meta_from_entity(meta: &EntityMeta) -> WriteEntityMeta {
     deletable.sort_by_key(|c| deletable_rank(c.deletable.unwrap()));
 
     let mut columns = Vec::new();
-    for c in own.into_iter().chain(audit).chain(deletable) {
+    for c in own
+        .into_iter()
+        .chain(audit)
+        .chain(deletable)
+        .chain(anonymized)
+    {
         let role: Option<&'static str> = if c.name == "uuid" {
             Some("uuid")
         } else if c.key {
@@ -2081,12 +2099,21 @@ pub async fn obliviate_rows(
         )
         .await
         .map_err(pg_bare)?;
+        // the uuid column types the parameter at prepare time — bind
+        // uuid-typed, never text (the driver serializes client-side and a
+        // String cannot serialize as uuid; psycopg passes untyped, which is
+        // why the reference never names this).
+        let uuid_typed = uuid::Uuid::parse_str(&t.uuid).map_err(|e| DalError {
+            js_name: None,
+            code: None,
+            message: format!("obliviate: target uuid {} is not a uuid: {e}", t.uuid),
+        })?;
         conn.execute(
             &format!(
                 "UPDATE \"{}\".\"{}\" SET anonymized_at = now(), updated_at = now(), version = version + 1 WHERE uuid = $1",
                 t.schema, t.table
             ),
-            &[&t.uuid],
+            &[&uuid_typed],
         )
         .await
         .map_err(pg_bare)?;

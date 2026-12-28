@@ -204,15 +204,21 @@ pub async fn write_ext_row(
         .map(|(c, _)| quote_ident(c))
         .collect::<Vec<_>>()
         .join(", ");
+    // The subject binds UUID-TYPED, never as text: PG types the parameter
+    // from the column at prepare time and a text-typed bind fails client-side
+    // at serialization (psycopg passes untyped, which is why the reference
+    // never names this). Same discipline as the executor's bind_typed.
+    let subject_uuid = uuid::Uuid::parse_str(subject).map_err(|e| crate::executor::DalError {
+        js_name: None,
+        code: None,
+        message: format!("ext row write: subject {subject} is not a uuid: {e}"),
+    })?;
     let mut vals: Vec<Box<dyn tokio_postgres::types::ToSql + Sync + Send>> = Vec::new();
-    vals.push(Box::new(subject.to_string()));
+    vals.push(Box::new(subject_uuid));
     for (_, v) in sealed {
         vals.push(Box::new(v.clone()));
     }
-    // $1 rides the explicit ::uuid cast in the SQL text: the driver binds
-    // String as typed TEXT and PG carries no assignment cast text→uuid —
-    // psycopg passes untyped, which is why the reference never names this.
-    let placeholders_tail = (2..=vals.len())
+    let placeholders = (1..=vals.len())
         .map(|i| format!("${i}"))
         .collect::<Vec<_>>()
         .join(", ");
@@ -222,7 +228,7 @@ pub async fn write_ext_row(
         .collect::<Vec<_>>()
         .join(", ");
     let sql = format!(
-        "INSERT INTO {}.{} (entity_uuid, {col_idents}) VALUES ($1::uuid, {placeholders_tail}) ON CONFLICT (entity_uuid) DO UPDATE SET {update_set}",
+        "INSERT INTO {}.{} (entity_uuid, {col_idents}) VALUES ({placeholders}) ON CONFLICT (entity_uuid) DO UPDATE SET {update_set}",
         quote_ident(schema),
         quote_ident(&format!("{table_name}_pii")),
     );
@@ -262,8 +268,13 @@ pub async fn read_ext_row(
         quote_ident(schema),
         quote_ident(&format!("{table_name}_pii")),
     );
+    let subject_uuid = uuid::Uuid::parse_str(subject).map_err(|e| crate::executor::DalError {
+        js_name: None,
+        code: None,
+        message: format!("ext row read: subject {subject} is not a uuid: {e}"),
+    })?;
     let rows = conn
-        .query(&sql, &[&subject])
+        .query(&sql, &[&subject_uuid])
         .await
         .map_err(|e| crate::executor::DalError {
             js_name: None,
