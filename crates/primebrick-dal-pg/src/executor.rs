@@ -94,6 +94,10 @@ pub struct WriteColumn {
     /// varchar capacity — the rendered sequence value never exceeds the
     /// column length (typed refusal at claim time, never a PG truncation).
     pub length: Option<u32>,
+    /// `@FieldSecured` — FLE born-secured (W-FLE.3 mirror): the column
+    /// lives ONLY in the sibling ext table, never in the base row; the
+    /// write funnel partitions it out before any SQL.
+    pub field_secured: bool,
 }
 
 // seq-bound identity facts are runtime data — Debug/Clone derived for the
@@ -223,6 +227,7 @@ pub fn write_meta_from_entity(meta: &EntityMeta) -> WriteEntityMeta {
             write_mode: c.write_mode,
             seq_bound,
             length: c.length,
+            field_secured: c.field_secured,
         });
     }
     // domain input excludes the entity handles — id/uuid are server-managed
@@ -937,10 +942,18 @@ pub async fn execute_add(
     meta: &WriteEntityMeta,
     payload: &primebrick_core::OrderedObject,
     actor: &str,
+    fle_custody: Option<&dyn crate::field_write_path::FieldKeyCustody>,
 ) -> Result<primebrick_core::OrderedObject, DalError> {
     let has_seq = meta.columns.iter().any(|c| c.seq_bound.is_some());
-    if !has_seq {
-        return execute_add_inner(conn, meta, payload, actor).await;
+    // FLE envelope composition (piece 4 ratified, W-SEQNOW.1 mirror): the tx
+    // envelope fires when seq-bound OR secured writes are attempted — the
+    // prelim partition rides the payload keys exactly like the reference;
+    // plain writes keep the legacy autocommit path, zero regression.
+    let prelim_keys: Vec<String> = payload.iter().map(|(k, _)| k.to_string()).collect();
+    let (_, prelim_secured) = crate::field_write_path::partition_secured_keys(meta, &prelim_keys);
+    let needs_envelope = has_seq || !prelim_secured.is_empty();
+    if !needs_envelope {
+        return execute_add_inner(conn, meta, payload, actor, fle_custody).await;
     }
     let mut resolved = payload.clone();
     // The reference's lazy mini-tx IS raw transaction-control statements on
@@ -956,7 +969,7 @@ pub async fn execute_add(
     let outcome: Result<primebrick_core::OrderedObject, DalError> = async {
         crate::sequence_runtime::resolve_seq_columns(conn, meta, &mut resolved, "create", actor)
             .await?;
-        execute_add_inner(conn, meta, &resolved, actor).await
+        execute_add_inner(conn, meta, &resolved, actor, fle_custody).await
     }
     .await;
     match outcome {
@@ -972,22 +985,65 @@ pub async fn execute_add(
 }
 
 async fn execute_add_inner(
-    conn: &impl tokio_postgres::GenericClient,
+    conn: &tokio_postgres::Client,
     meta: &WriteEntityMeta,
     payload: &primebrick_core::OrderedObject,
     actor: &str,
+    fle_custody: Option<&dyn crate::field_write_path::FieldKeyCustody>,
 ) -> Result<primebrick_core::OrderedObject, DalError> {
-    let keys: Vec<String> = payload
+    let all_keys: Vec<String> = payload
         .iter()
         .map(|(k, _)| k.to_string())
         .filter(|k| meta.by_name(k).is_none() || meta.by_name(k).unwrap().role != Some("id"))
         .collect();
 
-    if keys.is_empty() {
+    if all_keys.is_empty() {
         return Err(validation_error(
             "add: no columns to insert (all undefined?)".to_string(),
         ));
     }
+
+    // FLE split (piece 4.1 ratified): secured columns NEVER enter the base
+    // INSERT — the base row physically cannot carry them. The subject must
+    // be known before sealing: uuid v7 is total applicative identity, so an
+    // omitted uuid is generated app-side here and rides the base insert.
+    let (mut keys, secured_names) =
+        crate::field_write_path::partition_secured_keys(meta, &all_keys);
+    let mut owned_payload;
+    let payload = if secured_names.is_empty() {
+        payload.clone()
+    } else {
+        if fle_custody.is_none() {
+            return Err(crate::field_write_path::fle_custody_not_configured_error(
+                format!(
+                    "add on secured fields of \"{}\".\"{}\" without an injected custody port — sealing is impossible, so the write is impossible (fail-closed by construction)",
+                    meta.schema, meta.table
+                ),
+            ));
+        }
+        if meta.col("uuid").is_none() {
+            return Err(crate::field_write_path::fle_subject_required_error(
+                format!(
+                    "add: {} declares secured fields but has no uuid column — the key subject cannot exist",
+                    meta.entity_class
+                ),
+            ));
+        }
+        owned_payload = payload.clone();
+        if matches!(owned_payload.get("uuid"), None | Some(Value::Null)) {
+            owned_payload.insert("uuid", Value::string(crate::types_uuid::new_uuid_v7()));
+            keys.insert(0, "uuid".to_string());
+        }
+        owned_payload
+    };
+    let fle_subject = if secured_names.is_empty() {
+        None
+    } else {
+        payload
+            .get("uuid")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+    };
 
     let mut cols_sql: Vec<String> = Vec::new();
     let mut params_sql: Vec<String> = Vec::new();
@@ -1029,10 +1085,12 @@ async fn execute_add_inner(
     // write-only columns never ride the RETURNING — write-never-read means
     // the echo cannot carry them, and the row-derived audit delta is base
     // truth only (the fact-of-change entries are re-added bare downstream).
+    // secured columns never ride it either — the base row physically cannot
+    // carry them (enforcement by construction): the projection is base truth.
     let returning_cols: Vec<&str> = meta
         .columns
         .iter()
-        .filter(|c| c.write_mode != Some("only"))
+        .filter(|c| c.write_mode != Some("only") && !c.field_secured)
         .map(|c| c.name.as_str())
         .collect();
     let returning = returning_cols
@@ -1104,6 +1162,27 @@ async fn execute_add_inner(
     }
     let raw = decode_row(&rows[0]).map_err(dal_plain)?;
 
+    // FLE ext write: seal app-side and upsert the ext row on the SAME
+    // connection as the base insert — the envelope guarantees key row +
+    // base row + ext row commit atomically. RAM query index write-through
+    // is the W54 query-plane frontier, ledgered — never silent absence.
+    let mut fle_sealed: Option<Vec<(String, Option<String>)>> = None;
+    if !secured_names.is_empty() {
+        let custody = fle_custody.expect("custody presence validated at the split");
+        let subject = fle_subject.as_deref().unwrap_or("");
+        let dek = custody.resolve_dek(conn, &meta.schema, subject).await?;
+        let sealed = crate::field_write_path::seal_secured_values(
+            &meta.schema,
+            &dek,
+            subject,
+            &secured_names,
+            &payload,
+        )?;
+        crate::field_write_path::write_ext_row(conn, &meta.schema, &meta.table, subject, &sealed)
+            .await?;
+        fle_sealed = Some(sealed);
+    }
+
     let entity_id = raw.get("id").cloned();
     let entity_uuid = match raw.get("uuid") {
         Some(Value::Str(s)) => s.clone(),
@@ -1111,6 +1190,20 @@ async fn execute_add_inner(
     };
     let row_for_delta = full_row(meta, &raw);
     let mut delta = calculate_delta(&primebrick_core::OrderedObject::new(), &row_for_delta);
+    // FLE (piece 7 ratified): the audit carries the CIPHERTEXT representation
+    // of secured writes — never plaintext, never absence: the change is
+    // evidence, and crypto-shredding kills the whole history simultaneously.
+    if let Some(sealed) = &fle_sealed {
+        for (name, cipher) in sealed {
+            let wire = match cipher {
+                Some(c) => Value::string(c.clone()),
+                None => Value::Null,
+            };
+            let mut entry = primebrick_core::OrderedObject::new();
+            entry.insert("new", wire);
+            delta.insert(name, Value::Object(entry));
+        }
+    }
     apply_write_only_audit_delta(meta, &mut delta, &keys);
     write_audit_row(
         conn,
@@ -1152,7 +1245,7 @@ fn sqlstate_static(code: &str) -> &'static str {
 }
 
 async fn disambiguate_zero_rows(
-    conn: &impl tokio_postgres::GenericClient,
+    conn: &tokio_postgres::Client,
     meta: &WriteEntityMeta,
     conds: &[(String, Value, String)],
     expected_version: &Value,
@@ -1227,7 +1320,7 @@ fn extract_version(
 }
 
 async fn preselect(
-    conn: &impl tokio_postgres::GenericClient,
+    conn: &tokio_postgres::Client,
     meta: &WriteEntityMeta,
     uuid_value: &Value,
 ) -> Result<Option<primebrick_core::OrderedObject>, DalError> {
@@ -1249,10 +1342,16 @@ pub async fn execute_update(
     meta: &WriteEntityMeta,
     payload: &primebrick_core::OrderedObject,
     actor: &str,
+    fle_custody: Option<&dyn crate::field_write_path::FieldKeyCustody>,
 ) -> Result<primebrick_core::OrderedObject, DalError> {
     let has_seq = meta.columns.iter().any(|c| c.seq_bound.is_some());
-    if !has_seq {
-        return execute_update_inner(conn, meta, payload, actor).await;
+    // FLE envelope composition — same discipline as execute_add: seq-bound
+    // OR secured writes force the envelope; plain updates keep autocommit.
+    let prelim_keys: Vec<String> = payload.iter().map(|(k, _)| k.to_string()).collect();
+    let (_, prelim_secured) = crate::field_write_path::partition_secured_keys(meta, &prelim_keys);
+    let needs_envelope = has_seq || !prelim_secured.is_empty();
+    if !needs_envelope {
+        return execute_update_inner(conn, meta, payload, actor, fle_custody).await;
     }
     let mut resolved = payload.clone();
     // same raw-statement mini-tx discipline as execute_add — byte-faithful
@@ -1261,7 +1360,7 @@ pub async fn execute_update(
     let outcome: Result<primebrick_core::OrderedObject, DalError> = async {
         crate::sequence_runtime::resolve_seq_columns(conn, meta, &mut resolved, "update", actor)
             .await?;
-        execute_update_inner(conn, meta, &resolved, actor).await
+        execute_update_inner(conn, meta, &resolved, actor, fle_custody).await
     }
     .await;
     match outcome {
@@ -1277,10 +1376,11 @@ pub async fn execute_update(
 }
 
 async fn execute_update_inner(
-    conn: &impl tokio_postgres::GenericClient,
+    conn: &tokio_postgres::Client,
     meta: &WriteEntityMeta,
     payload: &primebrick_core::OrderedObject,
     actor: &str,
+    fle_custody: Option<&dyn crate::field_write_path::FieldKeyCustody>,
 ) -> Result<primebrick_core::OrderedObject, DalError> {
     let expected_version = extract_version(meta, payload)?;
     let uuid_value = payload.get("uuid").cloned().unwrap_or(Value::Null);
@@ -1290,14 +1390,39 @@ async fn execute_update_inner(
         .filter(|(k, _)| *k != "uuid" && *k != "version")
         .map(|(k, v)| (k.to_string(), v.clone()))
         .collect();
-    let user_fields: Vec<String> = meta
+    let all_user_fields: Vec<String> = meta
         .domain_order
         .iter()
         .filter(|k| remaining.iter().any(|(rk, _)| rk.as_str() == k.as_str()))
         .cloned()
         .collect();
-    if user_fields.is_empty() {
+    if all_user_fields.is_empty() {
         return Err(validation_error("update: no fields to update".to_string()));
+    }
+
+    // FLE split (piece 4.1): secured fields never enter the base SET clause
+    // — they ride the ext row through the same key, never rotated (piece 2
+    // fork C: resolution is get-or-create — a pre-existing row first-touched
+    // here legitimately mints, every later update reuses).
+    let (user_fields, secured_names) =
+        crate::field_write_path::partition_secured_keys(meta, &all_user_fields);
+    if !secured_names.is_empty() {
+        if fle_custody.is_none() {
+            return Err(crate::field_write_path::fle_custody_not_configured_error(
+                format!(
+                    "update on secured fields of \"{}\".\"{}\" without an injected custody port — sealing is impossible, so the write is impossible (fail-closed by construction)",
+                    meta.schema, meta.table
+                ),
+            ));
+        }
+        if matches!(uuid_value, Value::Null) {
+            return Err(crate::field_write_path::fle_subject_required_error(
+                format!(
+                    "update: {} writes secured fields without the row subject — uuid v7 is the total applicative identity (never a silent pre-read)",
+                    meta.entity_class
+                ),
+            ));
+        }
     }
 
     let old = preselect(conn, meta, &uuid_value).await?;
@@ -1380,7 +1505,7 @@ async fn execute_update_inner(
     let returning_cols: Vec<&str> = meta
         .columns
         .iter()
-        .filter(|c| c.write_mode != Some("only"))
+        .filter(|c| c.write_mode != Some("only") && !c.field_secured)
         .map(|c| c.name.as_str())
         .collect();
     let returning = returning_cols
@@ -1452,6 +1577,41 @@ async fn execute_update_inner(
     }
     let raw = decode_row(&rows[0]).map_err(dal_plain)?;
 
+    // FLE ext write — the update RE-SEALS WITH THE SAME KEY, never rotates
+    // (piece 2 fork C): resolution is get-or-create, so a pre-existing row
+    // first-touched here legitimately mints, and every later update reuses.
+    // The audit reads the OLD ciphertexts first — the change surfaces as
+    // ciphertext→ciphertext, plaintext never (piece 7 ratified).
+    let mut fle_sealed: Option<Vec<(String, Option<String>)>> = None;
+    let mut fle_old_ciphers: Vec<(String, Option<String>)> = Vec::new();
+    if !secured_names.is_empty() {
+        let custody = fle_custody.expect("custody presence validated at the split");
+        let subject = match &uuid_value {
+            Value::Str(s) => s.clone(),
+            _ => unreachable!("uuid presence validated at the split"),
+        };
+        let remaining_obj: primebrick_core::OrderedObject = remaining.iter().cloned().collect();
+        fle_old_ciphers = crate::field_write_path::read_ext_row(
+            conn,
+            &meta.schema,
+            &meta.table,
+            &subject,
+            &secured_names,
+        )
+        .await?;
+        let dek = custody.resolve_dek(conn, &meta.schema, &subject).await?;
+        let sealed = crate::field_write_path::seal_secured_values(
+            &meta.schema,
+            &dek,
+            &subject,
+            &secured_names,
+            &remaining_obj,
+        )?;
+        crate::field_write_path::write_ext_row(conn, &meta.schema, &meta.table, &subject, &sealed)
+            .await?;
+        fle_sealed = Some(sealed);
+    }
+
     let mut merged = old.clone().unwrap_or_default();
     for c in &meta.columns {
         if let Some(v) = raw.get(&c.name) {
@@ -1463,6 +1623,26 @@ async fn execute_update_inner(
         .filter(|r| meta.col(r).is_some())
         .collect();
     let mut delta = calculate_delta_with_forced(&old.unwrap_or_default(), &merged, &forced);
+    // FLE (piece 7 ratified): secured changes surface in the audit as
+    // ciphertext→ciphertext — the change is evidence, plaintext never.
+    if let Some(sealed) = &fle_sealed {
+        for (name, cipher) in sealed {
+            let wire_new = match cipher {
+                Some(c) => Value::string(c.clone()),
+                None => Value::Null,
+            };
+            let old_cipher = fle_old_ciphers
+                .iter()
+                .find(|(n, _)| n == name)
+                .and_then(|(_, v)| v.clone());
+            let mut entry = primebrick_core::OrderedObject::new();
+            if let Some(oc) = old_cipher {
+                entry.insert("old", Value::string(oc));
+            }
+            entry.insert("new", wire_new);
+            delta.insert(name, Value::Object(entry));
+        }
+    }
     apply_write_only_audit_delta(meta, &mut delta, &user_fields);
     let entity_id = raw.get("id").cloned().or_else(|| merged.get("id").cloned());
     let entity_uuid = match raw.get("uuid") {
@@ -1484,7 +1664,7 @@ async fn execute_update_inner(
 }
 
 pub async fn execute_soft_write(
-    conn: &impl tokio_postgres::GenericClient,
+    conn: &tokio_postgres::Client,
     meta: &WriteEntityMeta,
     payload: &primebrick_core::OrderedObject,
     actor: &str,
@@ -1515,7 +1695,7 @@ pub async fn execute_soft_write(
     let returning_cols: Vec<&str> = meta
         .columns
         .iter()
-        .filter(|c| c.write_mode != Some("only"))
+        .filter(|c| c.write_mode != Some("only") && !c.field_secured)
         .map(|c| c.name.as_str())
         .collect();
     let returning = returning_cols
@@ -1586,7 +1766,7 @@ pub async fn execute_soft_write(
 }
 
 pub async fn execute_delete(
-    conn: &impl tokio_postgres::GenericClient,
+    conn: &tokio_postgres::Client,
     meta: &WriteEntityMeta,
     payload: &primebrick_core::OrderedObject,
     actor: &str,
@@ -1595,7 +1775,7 @@ pub async fn execute_delete(
 }
 
 pub async fn execute_restore(
-    conn: &impl tokio_postgres::GenericClient,
+    conn: &tokio_postgres::Client,
     meta: &WriteEntityMeta,
     payload: &primebrick_core::OrderedObject,
     actor: &str,
@@ -1641,12 +1821,38 @@ fn uuid_v7_shaped(text: &str) -> bool {
     true
 }
 
+/// FLE ext join alias — mirror of query-builder.ts renderProjection: the
+/// base table physically cannot carry secured columns, rows come back
+/// ciphertext-shaped and the entity-service edge opens them.
+pub const FLE_ALIAS: &str = "__fle";
+
 fn select_list(meta: &WriteEntityMeta) -> String {
     meta.columns
         .iter()
-        .map(|c| format!("{}.\"{}\" AS \"{}\"", meta.qualified(), c.name, c.name))
+        .map(|c| {
+            if c.field_secured {
+                format!("{}.\"{}\" AS \"{}\"", FLE_ALIAS, c.name, c.name)
+            } else {
+                format!("{}.\"{}\" AS \"{}\"", meta.qualified(), c.name, c.name)
+            }
+        })
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// The census-driven ext join (mirror of query-builder.ts fleJoin): only
+/// when the entity declares secured columns — cost-isolation by construction.
+fn fle_ext_join(meta: &WriteEntityMeta) -> Option<String> {
+    if !meta.columns.iter().any(|c| c.field_secured) {
+        return None;
+    }
+    let ext_qualified = format!("\"{}\".\"{}_pii\"", meta.schema, meta.table);
+    Some(format!(
+        "LEFT JOIN {ext_qualified} {} ON {}.\"entity_uuid\" = {}.\"uuid\"",
+        FLE_ALIAS,
+        FLE_ALIAS,
+        meta.qualified()
+    ))
 }
 
 /// deletedRecords scoping — EXCLUDED default (IS NULL), ONLY (IS NOT NULL),
@@ -1765,7 +1971,15 @@ fn build_read_select(
     if include_total_window {
         projection.push_str(", COUNT(*) OVER() AS \"_total_records\"");
     }
-    let mut sql = format!("SELECT {projection} FROM {}{where_sql}", meta.qualified());
+    // FLE read composition: the ext join rides BETWEEN the base table and
+    // the WHERE — one join per select, zero cost for unsecured entities.
+    let join_sql = fle_ext_join(meta)
+        .map(|j| format!(" {j}"))
+        .unwrap_or_default();
+    let mut sql = format!(
+        "SELECT {projection} FROM {}{join_sql}{where_sql}",
+        meta.qualified()
+    );
     if let Some(order) = render_sorting(meta, sorting)? {
         sql.push_str(&format!(" ORDER BY {order}"));
     }
@@ -1824,6 +2038,60 @@ async fn select_rows(
         out.push(hydrate_row(meta, &raw));
     }
     Ok(out)
+}
+
+/// Oblivion target — one row of one secured entity: schema+table+uuid.
+/// The primitive is target-set-agnostic: the DOMAIN op resolves the
+/// ownership chain, this layer only executes.
+pub struct ObliviateTarget {
+    pub schema: String,
+    pub table: String,
+    pub uuid: String,
+}
+
+/// Oblivion primitive (piece 9 ratified — crypto-shredding), mirror of the
+/// reference `Repository.obliviateRows` (repository.ts:673) through the
+/// verified python mirror: the platform provides the batch-destroy
+/// primitive; the DOMAIN op owns the transaction boundary. For every
+/// target row, two SQL acts on this channel:
+///
+/// 1. key destruction — indiscriminate per-row shredding: the per-record
+///    key dying evaporates every secured value of the row together, by
+///    physics. The guard `destroyed_at IS NULL` makes repeat runs no-ops;
+///    rows whose key never existed are legitimate no-ops.
+/// 2. anonymized_at stamping with the concurrency-coherent version bump —
+///    soft-deleted rows are targets like any other: the trash is not
+///    oblivion.
+///
+/// Runs on the caller's channel exactly like the reference: inside a
+/// caller-managed transaction the acts join it atomically; on an
+/// autocommit channel each statement is its own commit. RAM-index
+/// coherence is NOT this layer's concern (the W54 query-plane frontier).
+pub async fn obliviate_rows(
+    conn: &tokio_postgres::Client,
+    targets: &[ObliviateTarget],
+) -> Result<(), DalError> {
+    for t in targets {
+        conn.execute(
+            &format!(
+                "UPDATE \"{}\".\"crypto_keys\" SET wrapped_dek = NULL, destroyed_at = now() WHERE subject_id = $1 AND destroyed_at IS NULL",
+                t.schema
+            ),
+            &[&t.uuid],
+        )
+        .await
+        .map_err(pg_bare)?;
+        conn.execute(
+            &format!(
+                "UPDATE \"{}\".\"{}\" SET anonymized_at = now(), updated_at = now(), version = version + 1 WHERE uuid = $1",
+                t.schema, t.table
+            ),
+            &[&t.uuid],
+        )
+        .await
+        .map_err(pg_bare)?;
+    }
+    Ok(())
 }
 
 pub async fn execute_find_by_uuid(

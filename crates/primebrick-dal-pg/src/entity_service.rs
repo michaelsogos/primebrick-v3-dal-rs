@@ -242,6 +242,10 @@ pub struct EntityService<'a> {
     /// audit actor display columns — created/updated always; deleter only
     /// when the column exists.
     actor_columns: Vec<String>,
+    /// FLE custody port — injected at construction when the entity declares
+    /// secured columns; writes fail closed without it, reads throw on
+    /// ciphertext — ciphertext never travels the wire unopened.
+    fle_custody: Option<&'a dyn crate::field_write_path::FieldKeyCustody>,
 }
 
 /// Audit ACTOR columns (`*_by`) — the lazy-ref contract applies to these
@@ -366,7 +370,18 @@ impl<'a> EntityService<'a> {
             filterable,
             sortable,
             actor_columns,
+            fle_custody: None,
         })
+    }
+
+    /// Chainable custody injection — mirror of the reference kwarg default
+    /// None: entities without secured columns never pay nor name it.
+    pub fn with_fle_custody(
+        mut self,
+        custody: Option<&'a dyn crate::field_write_path::FieldKeyCustody>,
+    ) -> Self {
+        self.fle_custody = custody;
+        self
     }
 
     // ── coercions — entity-service.ts byte-faithful ─────────────────────────
@@ -951,9 +966,40 @@ impl<'a> EntityService<'a> {
             if c.write_mode == Some("only") {
                 continue;
             }
+            // FLE (W-FLE.4 mirror of renderProjection): secured columns route
+            // to the ext join alias — the base table physically cannot carry
+            // them; rows come back ciphertext-shaped and the decrypt edge
+            // opens them at this service boundary.
+            if c.field_secured {
+                projections.push(format!(
+                    "{}.{}",
+                    crate::executor::FLE_ALIAS,
+                    quote_ident(c.name)
+                ));
+                continue;
+            }
             projections.push(format!("{base_ref}.{}", quote_ident(c.name)));
         }
         let mut joins = Vec::new();
+        // FLE ext join — census-driven (mirror of fleJoin): only when the
+        // entity declares secured columns, cost-isolation by construction.
+        if self.entity.columns.iter().any(|c| c.field_secured) {
+            let ext = format!(
+                "{}.{}",
+                quote_ident(self.entity.schema),
+                quote_ident(&format!("{}_pii", self.entity.table))
+            );
+            joins.push((
+                ext,
+                crate::executor::FLE_ALIAS.to_string(),
+                format!(
+                    "{}.{} = {base_ref}.{}",
+                    crate::executor::FLE_ALIAS,
+                    quote_ident("entity_uuid"),
+                    quote_ident("uuid")
+                ),
+            ));
+        }
         for col in &self.actor_columns {
             let alias = actor_alias(col);
             let col_ref = format!("{base_ref}.{}", quote_ident(col));
@@ -1013,6 +1059,71 @@ impl<'a> EntityService<'a> {
         joins.extend(rs.0.iter().cloned());
         projections.extend(rs.1.iter().cloned());
         (projections, joins)
+    }
+
+    /// The FLE decrypt edge (W-FLE.4 mirror): ciphertext rows transition to
+    /// plaintext ONCE, here, at the service boundary — after the SQL
+    /// composition, before the wire shaping. Zero-cost for rows without
+    /// ciphertext and entities without secured columns; fail-closed when
+    /// ciphertext meets a missing custody port.
+    async fn open_secured_edge(&self, rows: &mut [Value]) -> ServiceResult<()> {
+        let secured_keys: Vec<String> = self
+            .entity
+            .columns
+            .iter()
+            .filter(|c| c.field_secured)
+            .map(|c| c.name.to_string())
+            .collect();
+        if secured_keys.is_empty() || rows.is_empty() {
+            return Ok(());
+        }
+        let mut objs: Vec<OrderedObject> = Vec::new();
+        let mut present = false;
+        for row in rows.iter() {
+            if let Value::Object(o) = row {
+                if crate::field_read_path::row_carries_ciphertext(o, &secured_keys) {
+                    present = true;
+                }
+                objs.push(o.clone());
+            } else {
+                objs.push(OrderedObject::new());
+            }
+        }
+        if !present {
+            return Ok(());
+        }
+        crate::field_read_path::open_rows_secured_in_place(
+            self.entity.schema,
+            &mut objs,
+            &secured_keys,
+            self.fle_custody,
+            self.client,
+        )
+        .await
+        .map_err(|e| {
+            ServiceError::internal(format!(
+                "{}: {}",
+                e.js_name.unwrap_or("DalError"),
+                e.message
+            ))
+        })?;
+        crate::field_read_path::deserialize_secured_scalars_in_place(
+            &mut objs,
+            &secured_keys,
+            &|k| {
+                self.entity
+                    .columns
+                    .iter()
+                    .find(|c| c.name == k)
+                    .map(|c| c.pg_type)
+            },
+        );
+        for (row, obj) in rows.iter_mut().zip(objs) {
+            if matches!(row, Value::Object(_)) {
+                *row = Value::Object(obj);
+            }
+        }
+        Ok(())
     }
 
     // ── the list operation — entity-service.ts byte-faithful ───────────────
@@ -1135,7 +1246,9 @@ impl<'a> EntityService<'a> {
             has_deleted_at,
             sorting,
         };
-        let rows = run_page(self, &shape, &pg_type_of, page, page_size).await?;
+        let mut rows = run_page(self, &shape, &pg_type_of, page, page_size).await?;
+        // FLE decrypt edge — ciphertext never crosses this boundary.
+        self.open_secured_edge(&mut rows).await?;
         let mut total: i64 = 0;
         if !rows.is_empty() {
             total = match rows[0].as_object().and_then(|o| o.get("_total_records")) {
@@ -1227,7 +1340,9 @@ impl<'a> EntityService<'a> {
             &pg_type_of,
         )
         .map_err(ServiceError::internal)?;
-        let rows = self.run_select(&sql, &params).await?;
+        let mut rows = self.run_select(&sql, &params).await?;
+        // FLE decrypt edge — ciphertext never crosses this boundary.
+        self.open_secured_edge(&mut rows).await?;
         if rows.is_empty() {
             return Err(ServiceError::not_found(format!(
                 "No {} found with uuid {uuid}",
@@ -1338,6 +1453,20 @@ fn dal_to_service(err: crate::executor::DalError) -> ServiceError {
         Some("NotFoundErrorDal") | Some("NotFoundError") | Some("RecordVanishedErrorDal") => {
             "NotFoundError"
         }
+        // FLE typed errors propagate with their class name verbatim — the
+        // reference never rewraps them: FleKeyDestroyedError reaching the
+        // wire IS the erasure contract surface (write-after-erasure), never
+        // a degraded ServiceError.
+        Some(
+            name @ ("FleKeyDestroyedError"
+            | "FleCustodyNotConfiguredError"
+            | "FleSubjectRequiredError"
+            | "FleCustodyUnsealedError"
+            | "KmsOperationError"
+            | "WrappedBlobFormatError"
+            | "FieldIntegrityViolationError"
+            | "FieldCiphertextFormatError"),
+        ) => name,
         Some(_) => "ServiceError",
         None => "ServiceError",
     };
@@ -1364,9 +1493,15 @@ impl<'a> EntityService<'a> {
     pub async fn create(&self, entity: &Value) -> ServiceResult<Value> {
         let payload = payload_object(entity, "create")?;
         let wmeta = crate::executor::write_meta_from_entity(self.entity);
-        let row = crate::executor::execute_add(self.client, &wmeta, &payload, &self.actor_token)
-            .await
-            .map_err(dal_to_service)?;
+        let row = crate::executor::execute_add(
+            self.client,
+            &wmeta,
+            &payload,
+            &self.actor_token,
+            self.fle_custody,
+        )
+        .await
+        .map_err(dal_to_service)?;
         Ok(shape_row_dto(&row))
     }
 
@@ -1379,9 +1514,15 @@ impl<'a> EntityService<'a> {
         let mut payload = payload_object(entity, "update")?;
         payload.insert("uuid", Value::string(uuid));
         let wmeta = crate::executor::write_meta_from_entity(self.entity);
-        let row = crate::executor::execute_update(self.client, &wmeta, &payload, &self.actor_token)
-            .await
-            .map_err(dal_to_service)?;
+        let row = crate::executor::execute_update(
+            self.client,
+            &wmeta,
+            &payload,
+            &self.actor_token,
+            self.fle_custody,
+        )
+        .await
+        .map_err(dal_to_service)?;
         Ok(shape_row_dto(&row))
     }
 

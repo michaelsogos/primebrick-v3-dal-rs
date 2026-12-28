@@ -13,6 +13,7 @@ pub mod meta;
 pub mod query_plane;
 pub mod sqlgen;
 pub mod typemap;
+pub mod types_uuid;
 pub mod tzif;
 
 // The proc-macro crate is compile-time only — brick authors never name it:
@@ -102,6 +103,8 @@ pub mod display_template;
 pub mod entity_events;
 pub mod entity_registry;
 pub mod executor;
+pub mod field_read_path;
+pub mod field_write_path;
 pub mod meta_derivation;
 pub mod meta_merge;
 pub mod migrations;
