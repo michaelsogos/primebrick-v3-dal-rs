@@ -186,6 +186,7 @@ impl<'a> EntityService<'a> {
     async fn fetch_full_row(&self, uuid_value: &str) -> Result<Option<OrderedObject>, DalError> {
         let sql = format!("SELECT * FROM {} WHERE uuid = $1", self.meta.qualified());
         let uuid = uuid::Uuid::parse_str(uuid_value).map_err(|_| DalError {
+            detail: None,
             message: format!("fetch_full_row: invalid uuid {uuid_value}"),
             code: None,
             js_name: Some("Error"),
@@ -195,12 +196,14 @@ impl<'a> EntityService<'a> {
             .query_opt(&sql, &[&uuid])
             .await
             .map_err(|e| DalError {
+                detail: None,
                 message: crate::migrations::engine::bare_server_message(&e),
                 code: None,
                 js_name: Some("Error"),
             })?;
         match row {
             Some(r) => decode_row(&r).map(Some).map_err(|message| DalError {
+                detail: None,
                 message,
                 code: None,
                 js_name: Some("Error"),

@@ -76,6 +76,7 @@ fn merge_error(cls: &str, message: String) -> DalError {
     // The reference throws plain `new Error(...)` untyped — the class name
     // IS the wire name, no code (dal-py errors.py L41-45).
     DalError {
+        detail: None,
         js_name: Some("Error"),
         code: None,
         message: format!("withColumnConstraints[{cls}]: {message}"),

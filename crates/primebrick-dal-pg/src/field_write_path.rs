@@ -25,6 +25,7 @@ use crate::executor::DalError;
 /// sentinel value.
 pub fn fle_key_destroyed_error(message: String) -> DalError {
     DalError {
+        detail: None,
         js_name: Some("FleKeyDestroyedError"),
         code: Some("FLE_KEY_DESTROYED"),
         message,
@@ -44,6 +45,7 @@ pub fn is_fle_key_destroyed(err: &DalError) -> bool {
 /// write is impossible.
 pub fn fle_custody_not_configured_error(message: String) -> DalError {
     DalError {
+        detail: None,
         js_name: Some("FleCustodyNotConfiguredError"),
         code: Some("FLE_CUSTODY_NOT_CONFIGURED"),
         message,
@@ -56,6 +58,7 @@ pub fn fle_custody_not_configured_error(message: String) -> DalError {
 /// payload identity; a constructive error, never a silent pre-read).
 pub fn fle_subject_required_error(message: String) -> DalError {
     DalError {
+        detail: None,
         js_name: Some("FleSubjectRequiredError"),
         code: Some("FLE_SUBJECT_REQUIRED"),
         message,
@@ -172,6 +175,7 @@ pub fn seal_secured_values(
         };
         let ciphertext =
             seal_field_value(dek, subject, &serialized).map_err(|e| crate::executor::DalError {
+                detail: None,
                 js_name: Some(e.class_name()),
                 code: None,
                 message: e.to_string(),
@@ -209,6 +213,7 @@ pub async fn write_ext_row(
     // at serialization (psycopg passes untyped, which is why the reference
     // never names this). Same discipline as the executor's bind_typed.
     let subject_uuid = uuid::Uuid::parse_str(subject).map_err(|e| crate::executor::DalError {
+        detail: None,
         js_name: None,
         code: None,
         message: format!("ext row write: subject {subject} is not a uuid: {e}"),
@@ -239,6 +244,7 @@ pub async fn write_ext_row(
     conn.execute(&sql, &refs)
         .await
         .map_err(|e| crate::executor::DalError {
+            detail: None,
             js_name: None,
             code: None,
             message: format!("ext row write for subject {subject} failed: {e}"),
@@ -269,6 +275,7 @@ pub async fn read_ext_row(
         quote_ident(&format!("{table_name}_pii")),
     );
     let subject_uuid = uuid::Uuid::parse_str(subject).map_err(|e| crate::executor::DalError {
+        detail: None,
         js_name: None,
         code: None,
         message: format!("ext row read: subject {subject} is not a uuid: {e}"),
@@ -277,6 +284,7 @@ pub async fn read_ext_row(
         .query(&sql, &[&subject_uuid])
         .await
         .map_err(|e| crate::executor::DalError {
+            detail: None,
             js_name: None,
             code: None,
             message: format!("ext row read for subject {subject} failed: {e}"),
@@ -302,6 +310,7 @@ pub fn open_sealed_values(
                 None => None,
                 Some(ciphertext) => Some(open_field_value(dek, ciphertext).map_err(|e| {
                     crate::executor::DalError {
+                        detail: None,
                         js_name: Some(e.class_name()),
                         code: None,
                         message: e.to_string(),
