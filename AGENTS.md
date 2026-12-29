@@ -46,7 +46,7 @@ never counts:
 | action | command |
 |---|---|
 | image build (once) | `MSYS_NO_PATHCONV=1 docker build -t primebrick-v3-dal-rs:dev --target dev -f Dockerfile .` |
-| chain (fmt/clippy/test/deny/audit/arch-lint) | `MSYS_NO_PATHCONV=1 docker run --rm -v "D:/git/primebrick:/ws" -v primebrick-rs-cargo-registry:/usr/local/cargo/registry -v primebrick-rs-cargo-git:/usr/local/cargo/git -w /ws/primebrick-v3-dal-rs primebrick-v3-dal-rs:dev bash scripts/chain.sh` |
+| chain (fmt/clippy/test/deny/audit/arch-lint) | `bash scripts/chain-container.sh` — the governed wrapper: compiles into the linux-native volume `primebrick-rs-chain-targets`, never the repo checkout (RS-W62: virtiofs small-file wall measured write 90x/read 447x — a no-op validation cost 67s through the mount vs 3s native) |
 | gitflow audit | `bun ../primebrick-v3-sdk/tools/gitflow.ts audit` |
 
 The `/ws` parent mount is architectural: conformance testees live in the

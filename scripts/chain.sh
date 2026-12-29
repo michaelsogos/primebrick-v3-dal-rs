@@ -9,6 +9,18 @@ set -euo pipefail
 REPO_NAME="$(basename "$PWD")"
 echo "== chain: ${REPO_NAME}"
 
+# Target-dir law (RS-W62): inside a container the target tree must NEVER be
+# the repo checkout — through a Windows bind mount every artifact write pays
+# the virtiofs wall (measured 2026-12-30: write 90x, read-back 447x, 67s of
+# pure friction for a no-op validation). The governed entrypoint
+# scripts/chain-container.sh passes CARGO_TARGET_DIR explicitly; this default
+# is the enforcement half — any invocation inside docker is native-target by
+# construction, even a hand-written one. Host execution (never canonical)
+# keeps the cargo default.
+if [ -f /.dockerenv ] && [ -z "${CARGO_TARGET_DIR:-}" ]; then
+  export CARGO_TARGET_DIR="/cargo-targets/${REPO_NAME}"
+fi
+
 echo "-- step 1/6 fmt"
 cargo fmt --all -- --check
 
