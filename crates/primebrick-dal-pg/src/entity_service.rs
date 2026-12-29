@@ -291,10 +291,11 @@ pub struct EntityService<'a> {
     pub client: &'a tokio_postgres::Client,
     pub entity: &'static EntityMeta,
     pub meta: Value,
-    /// the actor is write-plane state — the list surface never reads it, the
-    /// W26+ growth does; construction contract regardless.
-    #[allow(dead_code)]
-    actor_token: String,
+    /// the actor is a per-call SUPPLIER — the faithful port of the reference
+    /// contract (entity-service.ts:209 `actor?: () => string`, US passes the
+    /// sdk requireActor): resolution happens at write time inside the requesting
+    /// task, never baked at construction. The list surface never invokes it.
+    actor_supplier: Box<dyn Fn() -> String + Send + Sync>,
     /// meta columns not opted out, restricted to physically ILIKE-safe
     /// (textlike) columns. uuid + every joined-name key are admitted on top
     /// of the SCOPE at filter time, never inside it.
@@ -355,7 +356,7 @@ impl<'a> EntityService<'a> {
         client: &'a tokio_postgres::Client,
         entity: &'static EntityMeta,
         meta: Value,
-        actor_token: &str,
+        actor_supplier: impl Fn() -> String + Send + Sync + 'static,
         display: Option<&str>,
     ) -> ServiceResult<EntityService<'a>> {
         // ref-display registration (RS-W39 — mirror of entity-service.ts:793
@@ -446,7 +447,7 @@ impl<'a> EntityService<'a> {
             client,
             entity,
             meta,
-            actor_token: actor_token.to_string(),
+            actor_supplier: Box::new(actor_supplier),
             searchable_scope,
             filterable,
             sortable,
@@ -1754,7 +1755,7 @@ pub fn make_entity_service<'a>(
     client: &'a tokio_postgres::Client,
     entity: &'static EntityMeta,
     meta: Value,
-    actor_token: &str,
+    actor_supplier: impl Fn() -> String + Send + Sync + 'static,
     display: Option<&str>,
 ) -> ServiceResult<EntityService<'a>> {
     if meta.as_object().is_none() {
@@ -1763,7 +1764,7 @@ pub fn make_entity_service<'a>(
             entity.entity_class
         )));
     }
-    EntityService::new(client, entity, meta, actor_token, display)
+    EntityService::new(client, entity, meta, actor_supplier, display)
 }
 
 // ─── write plane — RS-P2 pilot surface ─────────────────────────────────────
@@ -1853,7 +1854,7 @@ impl<'a> EntityService<'a> {
             self.client,
             &wmeta,
             &payload,
-            &self.actor_token,
+            &(self.actor_supplier)(),
             self.fle_custody.as_deref(),
         )
         .await
@@ -1874,7 +1875,7 @@ impl<'a> EntityService<'a> {
             self.client,
             &wmeta,
             &payload,
-            &self.actor_token,
+            &(self.actor_supplier)(),
             self.fle_custody.as_deref(),
         )
         .await
@@ -1891,9 +1892,14 @@ impl<'a> EntityService<'a> {
         payload.insert("uuid", Value::string(uuid));
         payload.insert("version", Value::Number(version as f64));
         let wmeta = crate::executor::write_meta_from_entity(self.entity);
-        let row = crate::executor::execute_delete(self.client, &wmeta, &payload, &self.actor_token)
-            .await
-            .map_err(dal_to_service)?;
+        let row = crate::executor::execute_delete(
+            self.client,
+            &wmeta,
+            &payload,
+            &(self.actor_supplier)(),
+        )
+        .await
+        .map_err(dal_to_service)?;
         Ok(shape_row_dto(&row))
     }
 
