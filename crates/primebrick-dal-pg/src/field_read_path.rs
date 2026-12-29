@@ -89,6 +89,7 @@ pub async fn open_rows_secured_in_place(
             };
             let opened =
                 open_field_value(&dek, &ciphertext).map_err(|e| crate::executor::DalError {
+                    detail: None,
                     js_name: Some(e.class_name()),
                     code: None,
                     message: e.to_string(),

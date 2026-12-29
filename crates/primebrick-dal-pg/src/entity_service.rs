@@ -74,11 +74,16 @@ pub struct ServiceError {
     pub js_name: &'static str,
     pub code: &'static str,
     pub message: String,
+    /// The PG wire DETAIL payload carried lossless from the DalError — the
+    /// brick bridge passes it to the server boundary, whose mapper parses it
+    /// once. Middle layers never inspect the payload.
+    pub detail: Option<String>,
 }
 
 impl ServiceError {
     pub fn validation(message: String) -> Self {
         ServiceError {
+            detail: None,
             js_name: "ValidationError",
             code: "VALIDATION",
             message,
@@ -86,6 +91,7 @@ impl ServiceError {
     }
     pub fn page_size_exceeded(message: String) -> Self {
         ServiceError {
+            detail: None,
             js_name: "PageSizeExceededError",
             code: "ERR13",
             message,
@@ -93,6 +99,7 @@ impl ServiceError {
     }
     pub fn page_out_of_range(message: String) -> Self {
         ServiceError {
+            detail: None,
             js_name: "PageOutOfRangeError",
             code: "PAGE_OUT_OF_RANGE",
             message,
@@ -100,6 +107,7 @@ impl ServiceError {
     }
     pub fn not_found(message: String) -> Self {
         ServiceError {
+            detail: None,
             js_name: "NotFoundError",
             code: "NOT_FOUND",
             message,
@@ -107,6 +115,7 @@ impl ServiceError {
     }
     pub fn internal(message: String) -> Self {
         ServiceError {
+            detail: None,
             js_name: "Error",
             code: "INTERNAL",
             message,
@@ -118,6 +127,7 @@ impl ServiceError {
     /// missing-column SQL error, never a silent wrong answer.
     pub fn fle_secured_query(where_: &str, sql_name: &str) -> Self {
         ServiceError {
+            detail: None,
             js_name: "FleSecuredQueryError",
             code: "FLE_SECURED_QUERY",
             message: format!(
@@ -1827,6 +1837,7 @@ fn dal_to_service(err: crate::executor::DalError) -> ServiceError {
         js_name,
         code,
         message: err.message,
+        detail: err.detail,
     }
 }
 

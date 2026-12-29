@@ -299,6 +299,7 @@ impl RamQueryIndex {
             .cells
             .get(property_key)
             .ok_or_else(|| crate::executor::DalError {
+                detail: None,
                 js_name: None,
                 code: None,
                 message: format!(
@@ -370,6 +371,7 @@ impl RamQueryIndex {
             .query(&sql, &[])
             .await
             .map_err(|e| crate::executor::DalError {
+                detail: None,
                 js_name: None,
                 code: None,
                 message: format!("RAM index warm scan failed for {property_key}: {e}"),
@@ -382,6 +384,7 @@ impl RamQueryIndex {
         for row in &rows {
             let decoded =
                 crate::executor::decode_row(row).map_err(|e| crate::executor::DalError {
+                    detail: None,
                     js_name: None,
                     code: None,
                     message: format!("RAM index warm decode failed: {e}"),

@@ -42,6 +42,7 @@ fn sequence_not_found(uuid: &str) -> DalError {
     // Mirror of SequenceNotFoundError — strict lookup, never a silent
     // fallback to a default. Carries the requested uuid in the message.
     DalError {
+        detail: None,
         js_name: Some("SequenceNotFoundError"),
         code: Some("VALIDATION"),
         message: format!("sequence not found: {uuid}"),
@@ -54,6 +55,7 @@ fn pg_err(e: tokio_postgres::Error) -> DalError {
         .map(|d| d.message().to_string())
         .unwrap_or_else(|| e.to_string());
     DalError {
+        detail: None,
         js_name: None,
         code: e
             .as_db_error()

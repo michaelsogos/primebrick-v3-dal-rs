@@ -47,6 +47,7 @@ const PLATFORM_SHARED_TABLES: [&str; 3] = ["user_profiles", "translations", "ser
 
 pub fn schema_domain_violation_error(message: String) -> DalError {
     DalError {
+        detail: None,
         js_name: Some("SchemaDomainViolationError"),
         code: Some("SCHEMA_DOMAIN_VIOLATION"),
         message,
@@ -240,6 +241,7 @@ pub async fn configure_connection_session(
             .batch_execute(&statements.join("; "))
             .await
             .map_err(|e| DalError {
+                detail: None,
                 js_name: None,
                 code: None,
                 message: crate::migrations::engine::bare_server_message(&e),

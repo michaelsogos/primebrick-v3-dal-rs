@@ -33,6 +33,9 @@ pub struct DalError {
     pub js_name: Option<&'static str>,
     pub code: Option<&'static str>,
     pub message: String,
+    /// The PG wire DETAIL payload (pg_raise jsonb string) — lossless carrier.
+    /// The boundary mapper parses it once; middle layers never inspect it.
+    pub detail: Option<String>,
 }
 
 impl std::fmt::Display for DalError {
@@ -44,6 +47,7 @@ impl std::error::Error for DalError {}
 
 pub fn validation_error(message: String) -> DalError {
     DalError {
+        detail: None,
         js_name: Some("ValidationError"),
         code: Some("VALIDATION"),
         message,
@@ -52,6 +56,7 @@ pub fn validation_error(message: String) -> DalError {
 
 pub fn missing_version_error(message: String) -> DalError {
     DalError {
+        detail: None,
         js_name: Some("MissingVersionError"),
         code: Some("ERR02"),
         message,
@@ -60,6 +65,7 @@ pub fn missing_version_error(message: String) -> DalError {
 
 pub fn record_vanished_error(message: String) -> DalError {
     DalError {
+        detail: None,
         js_name: Some("RecordVanishedError"),
         code: Some("ERR03"),
         message,
@@ -68,6 +74,7 @@ pub fn record_vanished_error(message: String) -> DalError {
 
 pub fn not_found_error(message: String) -> DalError {
     DalError {
+        detail: None,
         js_name: Some("NotFoundError"),
         code: Some("NOT_FOUND"),
         message,
@@ -896,6 +903,7 @@ pub async fn write_audit_row(
     );
     let refs = param_refs(&vals);
     conn.execute(&sql, &refs).await.map_err(|e| DalError {
+        detail: None,
         js_name: None,
         code: None,
         message: crate::migrations::engine::bare_server_message(&e),
@@ -905,6 +913,7 @@ pub async fn write_audit_row(
 
 fn dal_plain(message: String) -> DalError {
     DalError {
+        detail: None,
         js_name: None,
         code: None,
         message,
@@ -1262,6 +1271,9 @@ fn pg_bare(err: tokio_postgres::Error) -> DalError {
     // PG-originated: the sqlstate travels as the code, the bare server
     // message as the text — the testee renders the reference error shape
     DalError {
+        detail: err
+            .as_db_error()
+            .and_then(|d| d.detail().map(|s| s.to_string())),
         js_name: None,
         code: err.as_db_error().map(|d| sqlstate_static(d.code().code())),
         message: crate::migrations::engine::bare_server_message(&err),
@@ -2157,6 +2169,7 @@ pub async fn obliviate_rows(
         // String cannot serialize as uuid; psycopg passes untyped, which is
         // why the reference never names this).
         let uuid_typed = uuid::Uuid::parse_str(&t.uuid).map_err(|e| DalError {
+            detail: None,
             js_name: None,
             code: None,
             message: format!("obliviate: target uuid {} is not a uuid: {e}", t.uuid),
