@@ -318,6 +318,11 @@ pub struct EntityService<'a> {
     // Write-path entry points keep the borrowed shape (they never touch the
     // registry); only the query-plane service upgrades.
     fle_custody: Option<std::sync::Arc<dyn crate::field_write_path::FieldKeyCustody>>,
+    /// NATS event port — the integrated domain-event emission of the reference
+    /// write path (entity_service.py `_emit_write_event`): when wired, every write
+    /// drafts and emits fire-and-forget. None = eventless write by construction,
+    /// exactly like the reference without a port.
+    event_port: Option<std::sync::Arc<dyn crate::entity_events::EntityEventPort + Send + Sync>>,
     /// RAM query index keys (piece 6 ratified, W-FLE.5) — hot secured columns
     /// carry query power: the ONLY query plane ciphertext has. The index
     /// itself is process-global (registry), lazy-warmed at first touch.
@@ -453,6 +458,7 @@ impl<'a> EntityService<'a> {
             sortable,
             actor_columns,
             fle_custody: None,
+            event_port: None,
             hot_secured_keys,
         })
     }
@@ -465,6 +471,96 @@ impl<'a> EntityService<'a> {
     ) -> Self {
         self.fle_custody = custody;
         self
+    }
+
+    /// Chainable event-port injection — the wire to the fabric bus. Entities
+    /// flagged audit_trail never emit even when wired (the reference recursion
+    /// guard: audit rows emitting domain events would feed themselves).
+    pub fn with_event_port(
+        mut self,
+        port: Option<std::sync::Arc<dyn crate::entity_events::EntityEventPort + Send + Sync>>,
+    ) -> Self {
+        self.event_port = port;
+        self
+    }
+
+    /// The integrated domain-event emission — mirror of entity_service.py
+    /// `_emit_write_event`: audit_trail entities never emit; without a port the
+    /// write is eventless by construction. Fire-and-forget: an emission failure
+    /// NEVER crosses into the write outcome — the reference awaits-and-swallows
+    /// exactly the same way.
+    async fn emit_write_event(
+        &self,
+        action: &'static str,
+        uuid_value: &str,
+        actor: &str,
+        before: Option<OrderedObject>,
+        after: Option<OrderedObject>,
+    ) {
+        if self.entity.audit_trail {
+            return;
+        }
+        let Some(port) = &self.event_port else { return };
+        let norm = |row: &Option<OrderedObject>| -> Value {
+            match row {
+                Some(r) => {
+                    let mut out = OrderedObject::new();
+                    for (k, v) in r.iter() {
+                        out.insert(k, crate::entity_events::wire_normalize(v));
+                    }
+                    crate::entity_events::object_value(out)
+                }
+                None => Value::Null,
+            }
+        };
+        let empty = OrderedObject::new();
+        let delta = if action == "create" {
+            after
+                .as_ref()
+                .map(crate::entity_events::create_delta)
+                .unwrap_or_default()
+        } else {
+            crate::entity_events::diff_delta(
+                before.as_ref().unwrap_or(&empty),
+                after.as_ref().unwrap_or(&empty),
+            )
+        };
+        let version = after.as_ref().and_then(|r| r.get("version")).cloned();
+        let entity_api = crate::entity_registry::entity_api_name(self.entity.entity_class);
+        let draft = crate::entity_events::build_draft(
+            crate::entity_events::DraftEvent {
+                action,
+                entity: &entity_api,
+                uuid_value,
+                actor,
+                version: version.as_ref(),
+            },
+            norm(&before),
+            norm(&after),
+            crate::entity_events::object_value(delta),
+        );
+        if let Err(exc) = port.emit(&draft).await {
+            eprintln!(
+                "[dal] entity event emission failed for {entity_api} {action} {uuid_value}: {exc}"
+            );
+        }
+    }
+
+    /// Re-reads the full internal row post-write and reorders it in
+    /// entity-declaration order — the snapshot the domain event carries, same
+    /// query anatomy as the reference (SELECT * re-read, never the write's
+    /// RETURNING shape). A snapshot read failure degrades to no-event, never
+    /// to a write failure.
+    async fn event_snapshot(
+        &self,
+        wmeta: &crate::executor::WriteEntityMeta,
+        uuid_value: &str,
+    ) -> Option<OrderedObject> {
+        let qualified = wmeta.qualified();
+        match crate::entity_events::fetch_internal_row(self.client, &qualified, uuid_value).await {
+            Ok(row) => crate::entity_events::create_ordered_snapshot(&wmeta.columns, row),
+            Err(_) => None,
+        }
     }
 
     // ── coercions — entity-service.ts byte-faithful ─────────────────────────
@@ -1850,15 +1946,26 @@ impl<'a> EntityService<'a> {
     pub async fn create(&self, entity: &Value) -> ServiceResult<Value> {
         let payload = payload_object(entity, "create")?;
         let wmeta = crate::executor::write_meta_from_entity(self.entity);
+        let actor = (self.actor_supplier)();
         let row = crate::executor::execute_add(
             self.client,
             &wmeta,
             &payload,
-            &(self.actor_supplier)(),
+            &actor,
             self.fle_custody.as_deref(),
         )
         .await
         .map_err(dal_to_service)?;
+        if self.event_port.is_some() && !self.entity.audit_trail {
+            let uuid_value = row
+                .get("uuid")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let after = self.event_snapshot(&wmeta, &uuid_value).await;
+            self.emit_write_event("create", &uuid_value, &actor, None, after)
+                .await;
+        }
         Ok(shape_row_dto(&row))
     }
 
@@ -1871,15 +1978,27 @@ impl<'a> EntityService<'a> {
         let mut payload = payload_object(entity, "update")?;
         payload.insert("uuid", Value::string(uuid));
         let wmeta = crate::executor::write_meta_from_entity(self.entity);
+        let emits = self.event_port.is_some() && !self.entity.audit_trail;
+        let before = if emits {
+            self.event_snapshot(&wmeta, uuid).await
+        } else {
+            None
+        };
+        let actor = (self.actor_supplier)();
         let row = crate::executor::execute_update(
             self.client,
             &wmeta,
             &payload,
-            &(self.actor_supplier)(),
+            &actor,
             self.fle_custody.as_deref(),
         )
         .await
         .map_err(dal_to_service)?;
+        if emits {
+            let after = self.event_snapshot(&wmeta, uuid).await;
+            self.emit_write_event("update", uuid, &actor, before, after)
+                .await;
+        }
         Ok(shape_row_dto(&row))
     }
 
@@ -1892,14 +2011,21 @@ impl<'a> EntityService<'a> {
         payload.insert("uuid", Value::string(uuid));
         payload.insert("version", Value::Number(version as f64));
         let wmeta = crate::executor::write_meta_from_entity(self.entity);
-        let row = crate::executor::execute_delete(
-            self.client,
-            &wmeta,
-            &payload,
-            &(self.actor_supplier)(),
-        )
-        .await
-        .map_err(dal_to_service)?;
+        let emits = self.event_port.is_some() && !self.entity.audit_trail;
+        let before = if emits {
+            self.event_snapshot(&wmeta, uuid).await
+        } else {
+            None
+        };
+        let actor = (self.actor_supplier)();
+        let row = crate::executor::execute_delete(self.client, &wmeta, &payload, &actor)
+            .await
+            .map_err(dal_to_service)?;
+        if emits {
+            let after = self.event_snapshot(&wmeta, uuid).await;
+            self.emit_write_event("delete", uuid, &actor, before, after)
+                .await;
+        }
         Ok(shape_row_dto(&row))
     }
 

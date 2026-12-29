@@ -69,7 +69,7 @@ pub fn wire_normalize(value: &Value) -> Value {
 }
 
 /// Every column `{new: v}` — no `old` key, ever (contract shape).
-fn create_delta(after: &OrderedObject) -> OrderedObject {
+pub(crate) fn create_delta(after: &OrderedObject) -> OrderedObject {
     let mut delta = OrderedObject::new();
     for (k, v) in after.iter() {
         let mut cell = OrderedObject::new();
@@ -81,7 +81,7 @@ fn create_delta(after: &OrderedObject) -> OrderedObject {
 
 /// Exactly the fields whose values differ, `{old, new}` — audit-stamp
 /// fields included when they changed (they always do on a write).
-fn diff_delta(before: &OrderedObject, after: &OrderedObject) -> OrderedObject {
+pub(crate) fn diff_delta(before: &OrderedObject, after: &OrderedObject) -> OrderedObject {
     let mut delta = OrderedObject::new();
     for (key, new) in after.iter() {
         let old = before.get(key).cloned().unwrap_or(Value::Null);
@@ -95,7 +95,7 @@ fn diff_delta(before: &OrderedObject, after: &OrderedObject) -> OrderedObject {
     delta
 }
 
-fn object_value(obj: OrderedObject) -> Value {
+pub(crate) fn object_value(obj: OrderedObject) -> Value {
     Value::Object(obj)
 }
 
@@ -106,15 +106,15 @@ fn object_value(obj: OrderedObject) -> Value {
 /// The scalar event parts — grouped because the reference passes them as
 /// kwargs; Rust clippy caps free functions at 7 arguments and the group is
 /// semantically coherent (everything the EVENT carries minus the stamps).
-struct DraftEvent<'a> {
-    action: &'a str,
-    entity: &'a str,
-    uuid_value: &'a str,
-    actor: &'a str,
-    version: Option<&'a Value>,
+pub(crate) struct DraftEvent<'a> {
+    pub action: &'a str,
+    pub entity: &'a str,
+    pub uuid_value: &'a str,
+    pub actor: &'a str,
+    pub version: Option<&'a Value>,
 }
 
-fn build_draft(evt: DraftEvent, before: Value, after: Value, delta: Value) -> Value {
+pub(crate) fn build_draft(evt: DraftEvent, before: Value, after: Value, delta: Value) -> Value {
     let mut event = OrderedObject::new();
     event.insert("schema", Value::bigint(EVENT_SCHEMA_VERSION));
     event.insert("entity", Value::string(evt.entity));
@@ -137,13 +137,70 @@ fn build_draft(evt: DraftEvent, before: Value, after: Value, delta: Value) -> Va
     object_value(draft)
 }
 
+/// The full internal row — surrogate id included — by uuid, in physical
+/// select order. Free-standing exposure of the parallel type's method for
+/// the integrated write path (RS-W60) — one anatomy, two consumers.
+pub(crate) async fn fetch_internal_row(
+    conn: &tokio_postgres::Client,
+    qualified: &str,
+    uuid_value: &str,
+) -> Result<Option<OrderedObject>, DalError> {
+    let sql = format!("SELECT * FROM {qualified} WHERE uuid = $1");
+    let uuid = uuid::Uuid::parse_str(uuid_value).map_err(|_| DalError {
+        detail: None,
+        message: format!("fetch_internal_row: invalid uuid {uuid_value}"),
+        code: None,
+        js_name: Some("Error"),
+    })?;
+    let row = conn.query_opt(&sql, &[&uuid]).await.map_err(|e| DalError {
+        detail: None,
+        message: crate::migrations::engine::bare_server_message(&e),
+        code: None,
+        js_name: Some("Error"),
+    })?;
+    match row {
+        Some(r) => decode_row(&r).map(Some).map_err(|message| DalError {
+            detail: None,
+            message,
+            code: None,
+            js_name: Some("Error"),
+        }),
+        None => Ok(None),
+    }
+}
+
+/// CREATE snapshots carry entity-declaration order with the surrogate id
+/// LAST — free-standing exposure for the integrated write path (RS-W60).
+pub(crate) fn create_ordered_snapshot(
+    columns: &[crate::executor::WriteColumn],
+    row: Option<OrderedObject>,
+) -> Option<OrderedObject> {
+    let row = row?;
+    let mut out = OrderedObject::new();
+    for c in columns.iter().filter(|c| c.role != Some("id")) {
+        if let Some(v) = row.get(&c.name) {
+            out.insert(&c.name, v.clone());
+        }
+    }
+    for c in columns.iter().filter(|c| c.role == Some("id")) {
+        if let Some(v) = row.get(&c.name) {
+            out.insert(&c.name, v.clone());
+        }
+    }
+    Some(out)
+}
+
 /// The governed write path: executor write + by-construction event
 /// emission. Mirrors the reference layering — the raw executor emits
 /// nothing; events exist only through this service with a bound port.
 pub struct EntityService<'a> {
     conn: &'a tokio_postgres::Client,
     meta: &'a WriteEntityMeta,
-    actor: String,
+    /// actor supplier — mirror of the python reference `entity_events.py:148-152`
+    /// (callable-or-value `_actor_source` resolved per call): the port dropped
+    /// the semantics at birth (RS-W60 repair). Resolution happens at write time,
+    /// never frozen at construction.
+    actor_supplier: Box<dyn Fn() -> String + Send + Sync>,
     /// FLE custody port — the emission-capable layer is exactly where the
     /// reference threads it: writes seal through it, oblivion events ride
     /// the same wrapper. None = entity never declares secured columns.
@@ -156,14 +213,14 @@ impl<'a> EntityService<'a> {
     pub fn new(
         conn: &'a tokio_postgres::Client,
         meta: &'a WriteEntityMeta,
-        actor: &str,
+        actor_supplier: impl Fn() -> String + Send + Sync + 'static,
         event_port: Option<&'a dyn EntityEventPort>,
         entity_api_name: &str,
     ) -> Self {
         Self {
             conn,
             meta,
-            actor: actor.to_string(),
+            actor_supplier: Box::new(actor_supplier),
             event_port,
             entity_api_name: entity_api_name.to_string(),
             fle_custody: None,
@@ -246,8 +303,8 @@ impl<'a> EntityService<'a> {
     }
 
     pub async fn create(&self, payload: &OrderedObject) -> Result<OrderedObject, DalError> {
-        let result =
-            execute_add(self.conn, self.meta, payload, &self.actor, self.fle_custody).await?;
+        let actor = (self.actor_supplier)();
+        let result = execute_add(self.conn, self.meta, payload, &actor, self.fle_custody).await?;
         let uuid_value = result
             .get("uuid")
             .and_then(|v| v.as_str())
@@ -268,7 +325,7 @@ impl<'a> EntityService<'a> {
                 action: "create",
                 entity: &self.entity_api_name,
                 uuid_value: &uuid_value,
-                actor: &self.actor,
+                actor: &actor,
                 version: version.as_ref(),
             },
             Value::Null,
@@ -291,7 +348,7 @@ impl<'a> EntityService<'a> {
             self.conn,
             self.meta,
             &full_payload,
-            &self.actor,
+            &(self.actor_supplier)(),
             self.fle_custody,
         )
         .await?;
@@ -312,7 +369,8 @@ impl<'a> EntityService<'a> {
         if let Some(v) = version {
             payload.insert("version", v.clone());
         }
-        let result = execute_delete(self.conn, self.meta, &payload, &self.actor).await?;
+        let result =
+            execute_delete(self.conn, self.meta, &payload, &(self.actor_supplier)()).await?;
         let after = self.fetch_full_row(uuid_value).await?;
         let draft = self.build_change_draft("delete", uuid_value, &before, &after);
         self.emit(&draft).await;
@@ -330,7 +388,8 @@ impl<'a> EntityService<'a> {
         if let Some(v) = version {
             payload.insert("version", v.clone());
         }
-        let result = execute_restore(self.conn, self.meta, &payload, &self.actor).await?;
+        let result =
+            execute_restore(self.conn, self.meta, &payload, &(self.actor_supplier)()).await?;
         let after = self.fetch_full_row(uuid_value).await?;
         let draft = self.build_change_draft("restore", uuid_value, &before, &after);
         self.emit(&draft).await;
@@ -367,7 +426,7 @@ impl<'a> EntityService<'a> {
                 action,
                 entity: &self.entity_api_name,
                 uuid_value,
-                actor: &self.actor,
+                actor: &(self.actor_supplier)(),
                 version: version.as_ref(),
             },
             norm(before),
