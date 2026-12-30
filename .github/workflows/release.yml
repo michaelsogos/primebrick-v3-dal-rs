@@ -54,7 +54,14 @@ jobs:
           # attribute: cargo strips it on publish anyway, so the packaged
           # artifact is byte-identical — and verification now resolves against
           # the registry truth, exactly what consumers will resolve.
-          find . -name Cargo.toml -not -path "./target/*" -exec sed -i 's|path = "[^"]*", version|version|' {} +
+          # WORKSPACE SELECTIVITY (measured in the second live run): this repo
+          # is a cargo workspace — even publishing macros alone resolves the
+          # whole workspace, so the INTRA-repo path (dal-macros) must survive:
+          # stripping it creates a chicken-and-egg (dal-pg would require
+          # macros =X.Y.Z from a registry that does not carry it yet — macros
+          # is exactly what we are publishing). Strip only cross-repo paths:
+          # every primebrick pin line except the macros one.
+          sed -i '/primebrick-dal-macros/! s|path = "[^"]*", version|version|' crates/primebrick-dal-pg/Cargo.toml
 
           # cargo resolves registry deps at verify-compile time: a dep at the
           # tag version must be live in the sparse index before we can publish.
@@ -94,14 +101,18 @@ jobs:
             return 1
           }
 
-          # macros first — leaf proc-macro crate, no train deps
+          # workspace resolution needs decimal+core from the registry for ANY
+          # cargo operation here (even the macros dry-run resolves dal-pg):
+          # the awaits come FIRST, before either publish.
+          await_dep primebrick-decimal
+          await_dep primebrick-core
+
+          # macros first — leaf proc-macro crate, no train deps of its own
           publish crates/primebrick-dal-macros primebrick-dal-macros
 
           # dal-pg cannot resolve macros until the sparse index carries it:
           # same chicken-and-egg physics as the bootstrap ceremony (RS-H2/H3)
           await_dep primebrick-dal-macros
-          await_dep primebrick-decimal
-          await_dep primebrick-core
           publish crates/primebrick-dal-pg primebrick-dal-pg
 
           echo "release ${GITHUB_REF_NAME} complete"
