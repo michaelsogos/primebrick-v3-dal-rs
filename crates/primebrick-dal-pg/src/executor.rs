@@ -834,9 +834,11 @@ fn param_refs(params: &[Box<dyn ToSql + Sync + Send>]) -> Vec<&(dyn ToSql + Sync
 /// The reference goes through the Repository projection machinery and its
 /// default deletedRecords:EXCLUDED — the direct query mirrors exactly that
 /// semantic content (deleted profiles never resolve).
-fn actor_name_cache() -> &'static std::sync::RwLock<std::collections::HashMap<String, Option<String>>> {
-    static CACHE: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<String, Option<String>>>> =
-        std::sync::OnceLock::new();
+fn actor_name_cache()
+-> &'static std::sync::RwLock<std::collections::HashMap<String, Option<String>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashMap<String, Option<String>>>,
+    > = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
 }
 
