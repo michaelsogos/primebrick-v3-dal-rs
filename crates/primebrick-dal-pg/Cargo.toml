@@ -17,7 +17,7 @@ primebrick-dal-macros = { path = "../primebrick-dal-macros", version = "=3.0.0" 
 # PG timestamp wire text into time::OffsetDateTime (instant plane). Exact pins,
 # path edges inside the fabric workspace — transitive pins committed in Cargo.lock.
 primebrick-core = { path = "../../../primebrick-v3-core-rs", version = "=3.0.0" }
-primebrick-decimal = { path = "../../../primebrick-decimal-rs" }
+primebrick-decimal = { path = "../../../primebrick-decimal-rs", version = "=3.0.0" }
 time = "=0.3.55"
 
 # RS-W07 admissions (plan §8.3 register — candidates pre-approved, per-real-consumption):
