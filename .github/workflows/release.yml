@@ -1,0 +1,99 @@
+name: Release
+
+on:
+  push:
+    tags:
+      # Numeric version tags: 3.0.1, 3.1.0, ... — same contract as the npm precedent.
+      - "[0-9]+.[0-9]+.[0-9]+"
+
+# OIDC Trusted Publishing: zero stored tokens anywhere.
+# crates.io verifies the GitHub-issued OIDC token against the per-crate
+# Trusted Publisher configuration (owner / repo / THIS workflow filename —
+# the filename itself is part of the security contract, RFC 3691).
+# The temporary token expires after 30 minutes and the auth action revokes
+# it automatically when the job completes.
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Install Rust toolchain (pinned exact)
+        run: rustup toolchain install 1.100.1 --profile minimal
+
+      - name: Verify release invariant (tag == both manifest versions — train moves coupled)
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          for m in crates/primebrick-dal-macros/Cargo.toml crates/primebrick-dal-pg/Cargo.toml; do
+            VER="$(grep -m1 '^version' "$m" | sed 's/^version *= *"\(.*\)"$/\1/')"
+            if [ "$TAG" != "$VER" ]; then
+              echo "release invariant violated: tag $TAG != $m version $VER"
+              exit 1
+            fi
+          done
+          echo "release invariant ok: $TAG (macros + dal-pg coupled)"
+
+      - name: crates.io trusted token
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish — dep-await, dry-run verification, live upload, idempotent
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          set -e
+
+          # cargo resolves registry deps at verify-compile time: a dep at the
+          # tag version must be live in the sparse index before we can publish.
+          # Train bumps tag all repos close together — the await makes ordering
+          # fault-tolerant instead of a lottery. 5 minutes ceiling, fail-closed.
+          await_dep() {
+            local name="$1" shard
+            shard="$(printf '%s' "$name" | cut -c1-2)/$(printf '%s' "$name" | cut -c3-4)"
+            for i in $(seq 1 60); do
+              if curl -sf "https://index.crates.io/${shard}/${name}" | grep -q "\"vers\":\"${GITHUB_REF_NAME}\""; then
+                echo "dep ${name}@${GITHUB_REF_NAME} live in index"
+                return 0
+              fi
+              sleep 5
+            done
+            echo "dep ${name}@${GITHUB_REF_NAME} never appeared in the index — tagging order violated or upstream publish failed"
+            return 1
+          }
+
+          publish() {
+            local dir="$1" name="$2"
+            echo "-- ${name}: dry-run verify"
+            (cd "$dir" && cargo publish --dry-run)
+            echo "-- ${name}: live upload"
+            local out
+            if out="$(cd "$dir" && cargo publish 2>&1)"; then
+              echo "$out" | tail -2
+              return 0
+            fi
+            echo "$out"
+            # A re-run after a partial failure must converge, not die:
+            # the version already on the registry IS the desired end state.
+            if echo "$out" | grep -q "already exists"; then
+              echo "${name}@${GITHUB_REF_NAME} already exists on crates.io — idempotent success"
+              return 0
+            fi
+            return 1
+          }
+
+          # macros first — leaf proc-macro crate, no train deps
+          publish crates/primebrick-dal-macros primebrick-dal-macros
+
+          # dal-pg cannot resolve macros until the sparse index carries it:
+          # same chicken-and-egg physics as the bootstrap ceremony (RS-H2/H3)
+          await_dep primebrick-dal-macros
+          await_dep primebrick-decimal
+          await_dep primebrick-core
+          publish crates/primebrick-dal-pg primebrick-dal-pg
+
+          echo "release ${GITHUB_REF_NAME} complete"
