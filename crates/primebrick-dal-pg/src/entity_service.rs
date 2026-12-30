@@ -473,9 +473,7 @@ impl<'a> EntityService<'a> {
         self
     }
 
-    /// Chainable event-port injection — the wire to the fabric bus. Entities
-    /// flagged audit_trail never emit even when wired (the reference recursion
-    /// guard: audit rows emitting domain events would feed themselves).
+    /// Chainable event-port injection — the wire to the fabric bus.
     pub fn with_event_port(
         mut self,
         port: Option<std::sync::Arc<dyn crate::entity_events::EntityEventPort + Send + Sync>>,
@@ -485,7 +483,7 @@ impl<'a> EntityService<'a> {
     }
 
     /// The integrated domain-event emission — mirror of entity_service.py
-    /// `_emit_write_event`: audit_trail entities never emit; without a port the
+    /// `_emit_write_event`: emission is unconditional per the reference; without a port the
     /// write is eventless by construction. Fire-and-forget: an emission failure
     /// NEVER crosses into the write outcome — the reference awaits-and-swallows
     /// exactly the same way.
@@ -497,9 +495,13 @@ impl<'a> EntityService<'a> {
         before: Option<OrderedObject>,
         after: Option<OrderedObject>,
     ) {
-        if self.entity.audit_trail {
-            return;
-        }
+        // RS-P4 contract fix: the reference suppresses emission only for
+        // entities that ARE audit tables (isAuditTrailEntity — the recursion
+        // guard) or by explicit @Entity(events) opt-out — never for entities
+        // HAVING a trail (deferred-transaction.ts:949 + entity-service.ts
+        // doc :202-208). In rust the recursion is impossible by construction
+        // (write_audit_row writes through the raw conn, never the service
+        // layer), so no gate exists here at all.
         let Some(port) = &self.event_port else { return };
         let norm = |row: &Option<OrderedObject>| -> Value {
             match row {
@@ -1956,7 +1958,7 @@ impl<'a> EntityService<'a> {
         )
         .await
         .map_err(dal_to_service)?;
-        if self.event_port.is_some() && !self.entity.audit_trail {
+        if self.event_port.is_some() {
             let uuid_value = row
                 .get("uuid")
                 .and_then(Value::as_str)
@@ -1978,7 +1980,7 @@ impl<'a> EntityService<'a> {
         let mut payload = payload_object(entity, "update")?;
         payload.insert("uuid", Value::string(uuid));
         let wmeta = crate::executor::write_meta_from_entity(self.entity);
-        let emits = self.event_port.is_some() && !self.entity.audit_trail;
+        let emits = self.event_port.is_some();
         let before = if emits {
             self.event_snapshot(&wmeta, uuid).await
         } else {
@@ -2011,7 +2013,7 @@ impl<'a> EntityService<'a> {
         payload.insert("uuid", Value::string(uuid));
         payload.insert("version", Value::Number(version as f64));
         let wmeta = crate::executor::write_meta_from_entity(self.entity);
-        let emits = self.event_port.is_some() && !self.entity.audit_trail;
+        let emits = self.event_port.is_some();
         let before = if emits {
             self.event_snapshot(&wmeta, uuid).await
         } else {
@@ -2039,6 +2041,58 @@ impl<'a> EntityService<'a> {
     /// branch of the reference has no operand here (scope note, never
     /// silent absence: the first secured column landing in the lane must
     /// extend this probe, not rediscover it).
+    /// audit — the paged read of the entity audit trail, mirror of the
+    /// reference findAuditPage (audit-query.ts): newest first, the
+    /// unconditional LEFT JOIN to public.user_profiles yields
+    /// changed_by_display_name (COALESCE onto the raw actor on join miss)
+    /// and changed_by_idp_code. The join matches on text equality — the
+    /// actor column carries non-uuid writers (system, migration-*) for whom
+    /// a uuid cast would error the whole read.
+    pub async fn audit(&self, uuid: &str, page: i64, limit: i64) -> ServiceResult<Value> {
+        let wmeta = crate::executor::write_meta_from_entity(self.entity);
+        let table = format!("\"{}\".\"{}_audit\"", wmeta.schema, wmeta.table);
+        // typed uuid param — PG infers the parameter type from the comparison
+        // and a bare &str fails serialization (same driver lesson as the
+        // actor-name lookup)
+        let entity_uuid = uuid::Uuid::parse_str(uuid)
+            .map_err(|_| ServiceError::validation(format!("audit: malformed uuid '{uuid}'")))?;
+        let total_row = self
+            .client
+            .query_one(
+                &format!("SELECT COUNT(*)::int8 AS total FROM {table} WHERE entity_uuid = $1"),
+                &[&entity_uuid],
+            )
+            .await
+            .map_err(|e| ServiceError::internal(format!("audit count: {e}")))?;
+        let total: i64 = total_row.get(0);
+        let offset = (page.max(1) - 1) * limit;
+        let rows = self
+            .client
+            .query(
+                &format!(
+                    "SELECT a.uuid, a.entity_uuid, a.action, a.changed_at, a.changed_by,                      a.changed_by_name, a.version, a.delta,                      COALESCE(up.display_name, a.changed_by) AS changed_by_display_name,                      up.idp_code AS changed_by_idp_code                      FROM {table} a                      LEFT JOIN public.user_profiles up ON up.uuid::text = a.changed_by AND up.deleted_at IS NULL                      WHERE a.entity_uuid = $1                      ORDER BY a.changed_at DESC                      LIMIT $2 OFFSET $3"
+                ),
+                &[&entity_uuid, &limit, &offset],
+            )
+            .await
+            .map_err(|e| ServiceError::internal(format!("audit read: {e}")))?;
+        let mut data = Vec::new();
+        for row in &rows {
+            let decoded = crate::executor::decode_row(row)
+                .map_err(|e| ServiceError::internal(format!("audit decode: {e}")))?;
+            data.push(Value::Object(decoded));
+        }
+        let mut pagination = primebrick_core::OrderedObject::new();
+        pagination.insert("page", Value::bigint(page));
+        pagination.insert("limit", Value::bigint(limit));
+        pagination.insert("total", Value::bigint(total));
+        pagination.insert("hasMore", Value::Bool(page * limit < total));
+        let mut out = primebrick_core::OrderedObject::new();
+        out.insert("data", Value::Array(data));
+        out.insert("pagination", Value::Object(pagination));
+        Ok(Value::Object(out))
+    }
+
     pub async fn check_exists(&self, conditions: &Value) -> ServiceResult<Value> {
         let conds = match conditions {
             Value::Array(arr) if !arr.is_empty() => arr.clone(),

@@ -823,9 +823,32 @@ fn param_refs(params: &[Box<dyn ToSql + Sync + Send>]) -> Vec<&(dyn ToSql + Sync
 
 // ─── audit write ────────────────────────────────────────────────────────────
 
-/// Textual actors carry themselves; uuid-shaped actors resolve to NULL in v1
-/// (the profile-resolution path is a ledgered W3+ question).
-fn resolve_actor_name(actor: &str) -> Option<String> {
+/// Actor-name resolution for the audit snapshot — mirror of the reference
+/// resolveActorName (entity-service.ts:416-439): ONE truthful lookup per
+/// actor per process lifetime — the snapshot freezes the name at write time
+/// by definition, so a cached resolution is never the wrong value for the
+/// attribution semantics. Non-uuid actors self-describe (system, migration-*,
+/// nats subjects — the raw value IS the name); uuid-shaped actors resolve
+/// through public.user_profiles.display_name; unresolved uuids cache as null
+/// (the read-path fallback belongs there — orphan actors stay orphans).
+/// The reference goes through the Repository projection machinery and its
+/// default deletedRecords:EXCLUDED — the direct query mirrors exactly that
+/// semantic content (deleted profiles never resolve).
+fn actor_name_cache() -> &'static std::sync::RwLock<std::collections::HashMap<String, Option<String>>> {
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<String, Option<String>>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+async fn resolve_actor_name(
+    conn: &impl tokio_postgres::GenericClient,
+    actor: &str,
+) -> Option<String> {
+    if let Ok(guard) = actor_name_cache().read()
+        && let Some(cached) = guard.get(actor)
+    {
+        return cached.clone();
+    }
     let uuid_shaped = actor.len() == 36
         && actor.chars().enumerate().all(|(i, c)| {
             if matches!(i, 8 | 13 | 18 | 23) {
@@ -834,11 +857,28 @@ fn resolve_actor_name(actor: &str) -> Option<String> {
                 c.is_ascii_hexdigit()
             }
         });
-    if uuid_shaped {
-        None
-    } else {
+    let name = if !uuid_shaped {
         Some(actor.to_string())
+    } else {
+        // typed param, never a text cast: PG infers the parameter type from
+        // the uuid comparison and a bare &str serializes wrong (the driver
+        // encodes what the inferred type demands, not what rust happens to hold)
+        let actor_uuid = uuid::Uuid::parse_str(actor).ok();
+        match conn
+            .query(
+                "SELECT display_name FROM public.user_profiles WHERE uuid = $1 AND deleted_at IS NULL",
+                &[&actor_uuid],
+            )
+            .await
+        {
+            Ok(rows) => rows.first().and_then(|r| r.get::<_, Option<String>>(0)),
+            Err(_) => None,
+        }
+    };
+    if let Ok(mut cache) = actor_name_cache().write() {
+        cache.insert(actor.to_string(), name.clone());
     }
+    name
 }
 
 /// Mirror of makeTableAuditPort: a plain INSERT into `<table>_audit` with
@@ -883,7 +923,7 @@ pub async fn write_audit_row(
     vals.push(Box::new(Some(changed_by.to_string())));
     params_sql.push(format!("${}", vals.len()));
     cols.push("\"changed_by_name\"".to_string());
-    vals.push(Box::new(resolve_actor_name(changed_by)));
+    vals.push(Box::new(resolve_actor_name(conn, changed_by).await));
     params_sql.push(format!("${}", vals.len()));
     cols.push("\"version\"".to_string());
     vals.push(bind_typed(version, "int4").map_err(dal_plain)?);
