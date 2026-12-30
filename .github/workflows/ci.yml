@@ -12,6 +12,18 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
+      - name: Lane constellation — sibling repos at develop tip
+        run: |
+          # Cross-repo path deps resolve relative to the checkout PARENT —
+          # an isolated checkout cannot resolve them (measured red in the
+          # first develop runs). Reproduce the lane constellation exactly
+          # like local development: shallow clones of the siblings at the
+          # develop tip, explicitly — the default branch is main. Version
+          # coupling is train physics: siblings ride the same wave, exactly
+          # like the lane.
+          git clone --depth 1 --branch develop https://github.com/michaelsogos/primebrick-decimal-rs ../primebrick-decimal-rs
+          git clone --depth 1 --branch develop https://github.com/michaelsogos/primebrick-v3-core-rs ../primebrick-v3-core-rs
+
       - name: Install Rust toolchain (pinned exact)
         run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt,clippy
 
