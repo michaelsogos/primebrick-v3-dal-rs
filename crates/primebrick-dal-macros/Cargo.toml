@@ -1,10 +1,11 @@
 [package]
 name = "primebrick-dal-macros"
-version = "0.1.0"
+version = "3.0.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
-publish = false
+repository = "https://github.com/michaelsogos/primebrick-v3-dal-rs"
+homepage = "https://docs.primebrick.dev"
 description = "Entity authoring proc-macros of the Primebrick fabric — compile-time only, re-exported through primebrick-dal-pg"
 
 [lib]
