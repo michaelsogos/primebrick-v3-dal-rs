@@ -48,6 +48,14 @@ jobs:
         run: |
           set -e
 
+          # CI physics: the checkout is this repository alone — cross-repo
+          # sibling path deps cannot resolve here (measured in the first live
+          # run: no matching package named primebrick-decimal). Strip the path
+          # attribute: cargo strips it on publish anyway, so the packaged
+          # artifact is byte-identical — and verification now resolves against
+          # the registry truth, exactly what consumers will resolve.
+          find . -name Cargo.toml -not -path "./target/*" -exec sed -i 's|path = "[^"]*", version|version|' {} +
+
           # cargo resolves registry deps at verify-compile time: a dep at the
           # tag version must be live in the sparse index before we can publish.
           # Train bumps tag all repos close together — the await makes ordering
