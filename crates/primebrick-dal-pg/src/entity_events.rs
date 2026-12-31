@@ -288,7 +288,14 @@ impl<'a> EntityService<'a> {
         Some(out)
     }
 
-    async fn emit(&self, draft: &Value) {
+    async fn emit(&self, action: &str, draft: &Value) {
+        // RS-H6 item 1 — the authoring-level emission gate, mirror of the
+        // reference deferred-transaction.ts:950 (`entityEventsEnabled(
+        // op.meta.events, action)`): `events = false` silences every write,
+        // `events_except` silences the listed actions, absent = emitting.
+        if !crate::meta::events_enabled(&self.meta.events, action) {
+            return;
+        }
         if let Some(port) = self.event_port {
             // fire-and-forget — an emission failure NEVER fails the write;
             // the diagnostic surfaces on stderr exactly like the reference.
@@ -332,7 +339,7 @@ impl<'a> EntityService<'a> {
             after_norm.map(object_value).unwrap_or(Value::Null),
             object_value(delta),
         );
-        self.emit(&draft).await;
+        self.emit("create", &draft).await;
         Ok(result)
     }
 
@@ -354,7 +361,7 @@ impl<'a> EntityService<'a> {
         .await?;
         let after = self.fetch_full_row(uuid_value).await?;
         let draft = self.build_change_draft("update", uuid_value, &before, &after);
-        self.emit(&draft).await;
+        self.emit("update", &draft).await;
         Ok(result)
     }
 
@@ -373,7 +380,7 @@ impl<'a> EntityService<'a> {
             execute_delete(self.conn, self.meta, &payload, &(self.actor_supplier)()).await?;
         let after = self.fetch_full_row(uuid_value).await?;
         let draft = self.build_change_draft("delete", uuid_value, &before, &after);
-        self.emit(&draft).await;
+        self.emit("delete", &draft).await;
         Ok(result)
     }
 
@@ -392,7 +399,7 @@ impl<'a> EntityService<'a> {
             execute_restore(self.conn, self.meta, &payload, &(self.actor_supplier)()).await?;
         let after = self.fetch_full_row(uuid_value).await?;
         let draft = self.build_change_draft("restore", uuid_value, &before, &after);
-        self.emit(&draft).await;
+        self.emit("restore", &draft).await;
         Ok(result)
     }
 

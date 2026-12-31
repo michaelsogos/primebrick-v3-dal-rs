@@ -429,6 +429,23 @@ pub fn with_column_constraints(meta: &Value, entity: &EntityMeta) -> Result<Valu
         if phys.write_mode == Some("only") {
             col.insert("write_only", Value::Bool(true));
         }
+        // RS-H6 item 4 — depends_on cascade authoring: the macro attribute
+        // `#[column(depends_on = "<pivot>")]` derives the served byte shape of
+        // the TS authored fragment (entity-meta-merge golden case 17): both
+        // `field` and `filter_field` bound to the pivot sibling. An authored
+        // `depends_on` already present in the fragment wins verbatim — the
+        // passthrough surface is never clobbered by derivation.
+        if let Some(pivot) = phys.depends_on
+            && col.get("depends_on").is_none()
+        {
+            col.insert(
+                "depends_on",
+                Value::object([
+                    ("field".to_string(), Value::string(pivot)),
+                    ("filter_field".to_string(), Value::string(pivot)),
+                ]),
+            );
+        }
         // `@IanaOf` partner — the pair binding is a class fact like the seq
         // binding: the instant column's served meta carries the toggle naming
         // its zone column; never authored by hand (column-constraints.ts:199).

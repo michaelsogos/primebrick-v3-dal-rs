@@ -65,8 +65,7 @@ fn has_flag(meta: &[Meta], key: &str) -> bool {
         .any(|m| matches!(m, Meta::Path(p) if p.is_ident(key)))
 }
 
-const ENTITY_ARGS: &str =
-    "table, schema, auditable, deletable, audit_trail, audit_retention, public_entity";
+const ENTITY_ARGS: &str = "table, schema, auditable, deletable, audit_trail, audit_retention, \n    public_entity, events, events_except, clonable";
 
 /// Syntactic type shape of one struct field: the unwrapped type (Option
 /// stripped) and the nullability the type system itself carries.
@@ -257,6 +256,9 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
         "audit_trail",
         "audit_retention",
         "public_entity",
+        "events",
+        "events_except",
+        "clonable",
     ];
     for m in &top {
         let path = match m {
@@ -291,6 +293,39 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
     let audit_trail = has_flag(&top, "audit_trail");
     let public_entity = has_flag(&top, "public_entity");
     let audit_retention = nv_str(&top, "audit_retention").map(|s| s.value());
+    // RS-H6 item 1 — emission control authoring (mirror of the reference
+    // `@Entity(…, {events})`): `events = false` silences the entity,
+    // `events_except = "create,delete"` silences the listed write actions.
+    // Mutually exclusive — declaring both is an authoring contradiction.
+    let clonable = has_flag(&top, "clonable");
+    let events_false = nv_bool(&top, "events") == Some(false);
+    if nv_bool(&top, "events") == Some(true) {
+        errors.push(
+            syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "events = true is not in the authoring vocabulary — emitting is the default                  by design; the flag exists only to opt OUT (events = false) or to except                  actions (events_except = \"…\")",
+            )
+            .to_compile_error(),
+        );
+    }
+    let events_except: Vec<String> = nv_str(&top, "events_except")
+        .map(|s| {
+            s.value()
+                .split(',')
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if events_false && !events_except.is_empty() {
+        errors.push(
+            syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "events = false and events_except contradict each other — silencing the whole                  entity already covers every action; declare one or the other",
+            )
+            .to_compile_error(),
+        );
+    }
 
     let mut item_struct = match syn::parse::<ItemStruct>(input) {
         Ok(s) => s,
@@ -322,6 +357,7 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
             let mut default_sql: Option<String> = None;
             let mut write_mode: Option<String> = None;
             let mut cast_in_join: Option<String> = None;
+            let mut depends_on: Option<String> = None;
             let mut ref_entity: Option<String> = None;
             let mut audit: Option<String> = None;
             let mut deletable: Option<String> = None;
@@ -392,6 +428,7 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
                         default_sql = nv_str(&nested, "default_sql").map(|s| s.value());
                         write_mode = nv_str(&nested, "write_mode").map(|s| s.value());
                         cast_in_join = nv_str(&nested, "cast_in_join").map(|s| s.value());
+                        depends_on = nv_str(&nested, "depends_on").map(|s| s.value());
                     }
                 } else if attr.path().is_ident("ref_entity") {
                     if let Ok(lit) = attr.parse_args::<LitStr>() {
@@ -600,6 +637,7 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
                 retention,
                 index,
                 cast_in_join,
+                depends_on,
             }));
         }
     }
@@ -678,6 +716,7 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
                     retention: None,
                     index: None,
                     cast_in_join: None,
+                    depends_on: None,
                 }));
             }
         }
@@ -718,13 +757,84 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
                     retention: None,
                     index: None,
                     cast_in_join: None,
+                    depends_on: None,
                 }));
             }
         }
     }
 
+    // ── clonable capability injection (RS-H6 item 7) — the `Clonable`
+    //    mixin mirror (entity-base.ts:82-96): the immutable clone-audit
+    //    triple cloned_from/cloned_at/cloned_by, written once at clone
+    //    time, never user-editable. Struct fields first, then the META
+    //    columns in the same parent-first cascade as auditable/deletable.
+    if clonable && let syn::Fields::Named(fields) = &mut item_struct.fields {
+        fields
+            .named
+            .push(syn::parse_quote!(pub cloned_from: Option<String>));
+        fields
+            .named
+            .push(syn::parse_quote!(pub cloned_at: Option<#instant_ty>));
+        fields
+            .named
+            .push(syn::parse_quote!(pub cloned_by: Option<String>));
+        for (n, pg, refr) in [
+            ("cloned_from", "uuid", None),
+            ("cloned_at", "timestamptz", None),
+            ("cloned_by", "text", Some("user_profile")),
+        ] {
+            let facet = match n {
+                "cloned_from" => "CLONED_FROM",
+                "cloned_at" => "CLONED_AT",
+                _ => "CLONED_BY",
+            };
+            capability_columns.push(build_column_tokens(ColumnInputs {
+                fname: n.to_string(),
+                sql_name: None,
+                pg_type: pg.to_string(),
+                nullable: true,
+                key: false,
+                key_generated: None,
+                unique: false,
+                audit: None,
+                deletable: None,
+                ref_entity: refr.map(str::to_string),
+                default_sql: None,
+                length: None,
+                precision: None,
+                scale: None,
+                write_mode: None,
+                clone_facet: Some(facet.to_string()),
+                sequence: None,
+                iana_of: None,
+                field_secured: false,
+                secured_hot: false,
+                personal_data: false,
+                partition: None,
+                retention: None,
+                index: None,
+                cast_in_join: None,
+                depends_on: None,
+            }));
+        }
+    }
+
     let errors_tokens: Vec<proc_macro2::TokenStream> = errors;
     let audit_retention_tokens = opt_str_tokens(&audit_retention);
+
+    // RS-H6 item 1 — the emission-control tokens: default Emitting,
+    // `events = false` Silenced, `events_except` the verbatim action list.
+    let events_tokens: proc_macro2::TokenStream = if events_false {
+        quote!(::primebrick_dal_pg::meta::EventsMeta::Silenced)
+    } else if events_except.is_empty() {
+        quote!(::primebrick_dal_pg::meta::EventsMeta::Emitting)
+    } else {
+        let actions = events_except.iter().map(|a| {
+            let lit = syn::LitStr::new(a, proc_macro2::Span::call_site());
+            quote!(#lit)
+        });
+        quote!(::primebrick_dal_pg::meta::EventsMeta::Except(&[#(#actions),*]))
+    };
 
     let expanded = quote! {
         #item_struct
@@ -742,6 +852,8 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
                     audit_trail: #audit_trail,
                     audit_retention: #audit_retention_tokens,
                     public_entity: #public_entity,
+                    events: #events_tokens,
+                    clonable: #clonable,
                     columns: &[#(#capability_columns,)* #(#declared),*],
                     calculated: &[#(#calculated),*],
                 };
@@ -780,6 +892,7 @@ struct ColumnInputs {
     retention: Option<String>,
     index: Option<IndexTuple>,
     cast_in_join: Option<String>,
+    depends_on: Option<String>,
 }
 
 fn opt_str_tokens(v: &Option<String>) -> proc_macro2::TokenStream {
@@ -858,6 +971,7 @@ fn build_column_tokens(c: ColumnInputs) -> proc_macro2::TokenStream {
         None => quote!(None),
     };
     let cast_in_join = opt_str_tokens(&c.cast_in_join);
+    let depends_on = opt_str_tokens(&c.depends_on);
     quote! {
         ::primebrick_dal_pg::meta::ColumnMeta {
             name: #sql_name,
@@ -885,6 +999,7 @@ fn build_column_tokens(c: ColumnInputs) -> proc_macro2::TokenStream {
             retention: #retention,
             index: #index,
             cast_in_join: #cast_in_join,
+            depends_on: #depends_on,
         }
     }
 }

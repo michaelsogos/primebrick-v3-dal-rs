@@ -60,6 +60,12 @@ pub struct ColumnMeta {
     pub index: Option<IndexMeta>,
     /// `@Column({ castInJoin })` — join projection cast.
     pub cast_in_join: Option<&'static str>,
+    /// RS-H6 item 4 — `#[column(depends_on = "<sibling>")]` on a ref field:
+    /// the cascade edge to the physical sibling pivot column. The meta
+    /// merge carries it into the served column exactly like the reference
+    /// fragment-authored form (column-constraints.ts:519-540) — authoring
+    /// here derives the same wire truth without a hand-written fragment key.
+    pub depends_on: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -97,6 +103,33 @@ pub struct CalculatedMeta {
     pub nullable: bool,
 }
 
+/// Domain-event emission control — the rust mirror of the reference
+/// `EntityEventsConfig` (primebrick-dal-v3 entity/events.ts:123):
+/// `false` silences the entity entirely, `{except:[...]}` silences the
+/// listed write actions, absent = emitting (the default by design —
+/// entity-decorators.ts:372-375). The action strings are the reference
+/// write vocabulary (create/update/delete/restore/purge/duplicate and
+/// the bulk family).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventsMeta {
+    /// Absent declaration — every governed write emits (the default).
+    Emitting,
+    /// `events = false` — the entity never emits.
+    Silenced,
+    /// `events_except = "…"` — the listed write actions are silenced.
+    Except(&'static [&'static str]),
+}
+
+/// Runtime verdict mirror of `entityEventsEnabled` (events.ts:186-193):
+/// false → false, absent → true, except → membership test.
+pub fn events_enabled(cfg: &EventsMeta, action: &str) -> bool {
+    match cfg {
+        EventsMeta::Silenced => false,
+        EventsMeta::Emitting => true,
+        EventsMeta::Except(actions) => !actions.contains(&action),
+    }
+}
+
 /// Entity-level metadata — the projection of `#[entity(...)]` plus the
 /// merged column set, capability-injected columns first (the parent-first
 /// mixin order of the TS chain: auditable block, then deletable block,
@@ -114,6 +147,13 @@ pub struct EntityMeta {
     pub audit_retention: Option<&'static str>,
     /// `@PublicEntity` — schema-less public exposure marker.
     pub public_entity: bool,
+    /// RS-H6 item 1 — the emission control flag, mirror of the reference
+    /// `@Entity(…, {events})` option. The governed write path gates on it.
+    pub events: EventsMeta,
+    /// RS-H6 item 7 — the entity carries the clone-audit triple
+    /// (the `Clonable` mixin mirror): the fact derives at authoring time,
+    /// the duplicate router reads it instead of a manual wiring.
+    pub clonable: bool,
     pub columns: &'static [ColumnMeta],
     pub calculated: &'static [CalculatedMeta],
 }
