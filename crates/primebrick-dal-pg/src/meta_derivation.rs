@@ -955,6 +955,10 @@ pub fn materialize_decl(doc: &Value) -> Result<EntitySpec, DeriveError> {
         }
 
         // @ForeignKey — lazy thunk mirror: the synthesized target spec.
+        // RS-H6 item 2 — the object form also carries the reference
+        // ForeignKeyOptions (column/onDelete/onUpdate/name): additive wire
+        // keys, absent in every golden fixture — the measured surface is
+        // unchanged, the macro-authored path needs the full vocabulary.
         if let Some(fk_val) = present(obj_get(col, "foreign_key")) {
             let (table, partitioned, no_key) = if let Some(t) = wire_str(fk_val) {
                 (t, false, false)
@@ -971,14 +975,34 @@ pub fn materialize_decl(doc: &Value) -> Result<EntitySpec, DeriveError> {
                         .unwrap_or(false),
                 )
             };
+            let fk_column = if wire_str(fk_val).is_some() {
+                None
+            } else {
+                present(obj_get(fk_val, "column")).and_then(wire_str)
+            };
+            let fk_on_delete = if wire_str(fk_val).is_some() {
+                None
+            } else {
+                present(obj_get(fk_val, "on_delete")).and_then(wire_str)
+            };
+            let fk_on_update = if wire_str(fk_val).is_some() {
+                None
+            } else {
+                present(obj_get(fk_val, "on_update")).and_then(wire_str)
+            };
+            let fk_name = if wire_str(fk_val).is_some() {
+                None
+            } else {
+                present(obj_get(fk_val, "name")).and_then(wire_str)
+            };
             let target = materialize_fk_target(&table, &schema, partitioned, no_key);
             let reg = touch_column(&mut spec.columns, &prop);
             reg.foreign_key = Some(ForeignKeyReg {
                 target,
-                column: None,
-                on_delete: None,
-                on_update: None,
-                name: None,
+                column: fk_column,
+                on_delete: fk_on_delete,
+                on_update: fk_on_update,
+                name: fk_name,
             });
         }
     }
@@ -2318,4 +2342,101 @@ pub fn derive_outcome(doc: &Value) -> Result<Value, DeriveError> {
     let spec = materialize_decl(doc)?;
     let meta = derive_persistence_meta(&spec)?;
     Ok(serialize_meta(&meta))
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// RS-H6 batch B — the macro-meta bridge: derivations FROM `EntityMeta`.
+// The migration pipeline historically consumed hand-written decl documents
+// (the golden fixture wire); the macro-authored entity is the same authoring
+// truth in compile-time form. These two derivations close the bridge — the
+// brick never writes the decl fragment by hand.
+// ════════════════════════════════════════════════════════════════════════════
+
+/// Derive the persistence-shape `foreignKeys` array from the macro meta —
+/// the same resolution the reference applies in `getEntityPersistenceMeta`
+/// (entity-decorators.ts:1593-1601): `refColumn` defaults to the target key
+/// column (uuid by platform construction), `onDelete` restrict, `onUpdate`
+/// no_action, `name` `<table>_<column>_fkey`; the referenced schema defaults
+/// to the declaring entity's own schema exactly like the pipeline resolves
+/// the synthesized target (meta_derivation.rs:2080-2084).
+pub fn foreign_keys_meta(entity: &crate::meta::EntityMeta) -> Vec<Value> {
+    let mut out = Vec::new();
+    for col in entity.columns {
+        let Some(fk) = col.foreign_key else { continue };
+        out.push(Value::object([
+            entry_pair("column", Value::string(col.name)),
+            entry_pair("refSchema", Value::string(entity.schema)),
+            entry_pair("refTable", Value::string(fk.target)),
+            entry_pair("refColumn", Value::string(fk.column.unwrap_or("uuid"))),
+            entry_pair(
+                "onDelete",
+                Value::string(fk.on_delete.unwrap_or("restrict")),
+            ),
+            entry_pair(
+                "onUpdate",
+                Value::string(fk.on_update.unwrap_or("no_action")),
+            ),
+            entry_pair(
+                "name",
+                Value::string(
+                    fk.name
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("{}_{}_fkey", entity.table, col.name)),
+                ),
+            ),
+        ]));
+    }
+    out
+}
+
+/// Derive the decl document for the migration pipeline from the macro meta —
+/// the bridge that makes the pipeline consume the compile-time authoring
+/// truth instead of a hand-written fragment. Column shape mirrors the golden
+/// fixture wire: `pg_type` travels in its canonical spelled form (the macro
+/// meta already carries modifiers applied); `foreign_key` uses the object
+/// form so every authored option reaches the pipeline verbatim.
+pub fn entity_decl_document(entity: &crate::meta::EntityMeta) -> Value {
+    let mut columns = Vec::new();
+    for col in entity.columns {
+        let mut obj = vec![
+            entry_pair("property_key", Value::string(col.property)),
+            entry_pair("sql_name", Value::string(col.name)),
+            entry_pair("pg_type", Value::string(col.pg_type)),
+            entry_pair("nullable", Value::Bool(col.nullable)),
+        ];
+        if col.key {
+            obj.push(entry_pair("key", Value::Bool(true)));
+            if let Some(kg) = col.key_generated {
+                obj.push(entry_pair("key_generated", Value::string(kg)));
+            }
+        }
+        if col.unique {
+            obj.push(entry_pair("unique", Value::Bool(true)));
+        }
+        if let Some(d) = col.default_sql {
+            obj.push(entry_pair("default_sql", Value::string(d)));
+        }
+        if let Some(fk) = col.foreign_key {
+            let mut fk_obj = vec![entry_pair("table", Value::string(fk.target))];
+            if let Some(c) = fk.column {
+                fk_obj.push(entry_pair("column", Value::string(c)));
+            }
+            if let Some(v) = fk.on_delete {
+                fk_obj.push(entry_pair("on_delete", Value::string(v)));
+            }
+            if let Some(v) = fk.on_update {
+                fk_obj.push(entry_pair("on_update", Value::string(v)));
+            }
+            if let Some(v) = fk.name {
+                fk_obj.push(entry_pair("name", Value::string(v)));
+            }
+            obj.push(entry_pair("foreign_key", Value::object(fk_obj)));
+        }
+        columns.push(Value::object(obj));
+    }
+    Value::object([
+        entry_pair("schema", Value::string(entity.schema)),
+        entry_pair("table_name", Value::string(entity.table)),
+        entry_pair("columns", Value::Array(columns)),
+    ])
 }

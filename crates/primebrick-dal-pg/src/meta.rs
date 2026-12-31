@@ -66,6 +66,41 @@ pub struct ColumnMeta {
     /// fragment-authored form (column-constraints.ts:519-540) — authoring
     /// here derives the same wire truth without a hand-written fragment key.
     pub depends_on: Option<&'static str>,
+    /// RS-H6 item 3 — `#[cache_key]` marks the single cache-key property,
+    /// mirror of the reference `@CacheKey()` (cache-decorators.ts:62-68).
+    /// The cache derivation reads the mark; the fallback chain
+    /// (row.uuid then the key column) stays in the port exactly like the
+    /// reference.
+    pub cache_key: bool,
+    /// RS-H6 item 2 — `#[foreign_key(target = "<table>", …)]`: the physical
+    /// REFERENCES declaration, mirror of the reference `@ForeignKey`.
+    /// Options stay unresolved here — the TS-resolution defaults
+    /// (restrict / no_action / `<table>_<column>_fkey` / target key column)
+    /// apply at derivation time, never at authoring time.
+    pub foreign_key: Option<ForeignKeyMeta>,
+}
+
+/// The cache facet carried in `EntityMeta` — `ttl_ms: None` is the bare
+/// `@Cached()` form (no expiry, immutable data only), never the absent facet.
+#[derive(Debug, Clone, Copy)]
+pub struct CacheMeta {
+    pub ttl_ms: Option<u32>,
+}
+
+/// The carried form of a `#[foreign_key]` declaration — the target names
+/// the referenced TABLE (the rust-lane resolution contract: the TS lazy
+/// thunk reads the target class META at meta-read time; the rust decl
+/// pipeline is table-centric by golden contract — schema-ddl-generation
+/// create/foreign-keys-inline).
+#[derive(Debug, Clone, Copy)]
+pub struct ForeignKeyMeta {
+    pub target: &'static str,
+    /// Referenced column on the target — `None` resolves the target key
+    /// column at derivation (uuid by platform construction).
+    pub column: Option<&'static str>,
+    pub on_delete: Option<&'static str>,
+    pub on_update: Option<&'static str>,
+    pub name: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -154,6 +189,15 @@ pub struct EntityMeta {
     /// (the `Clonable` mixin mirror): the fact derives at authoring time,
     /// the duplicate router reads it instead of a manual wiring.
     pub clonable: bool,
+    /// RS-H6 item 3 — the cache facet, mirror of the reference `@Cached`:
+    /// `cached = <ms>` carries the positive millisecond ttl (zero rejected
+    /// at compile time exactly like the reference throw); the bare `cached`
+    /// flag is the reference `@Cached()` form — cached without expiry, the
+    /// immutable-data contract (cache-decorators.ts:53-60). `None` here
+    /// means the entity is not cached at all.
+    /// The cache plane derivation builds `CacheEntityFacts` from this fact
+    /// plus the single `cache_key` column mark — zero manual wiring.
+    pub cache: Option<CacheMeta>,
     pub columns: &'static [ColumnMeta],
     pub calculated: &'static [CalculatedMeta],
 }

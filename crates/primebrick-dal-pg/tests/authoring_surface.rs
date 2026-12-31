@@ -237,6 +237,196 @@ fn depends_on_lands_in_the_served_meta_column() {
     );
 }
 
+// ── item 2: foreign_key authoring — the DDL-bound physical constraint ────
+
+#[allow(dead_code)]
+#[entity(table = "h6_spec_fk_target")]
+struct FkTargetEntity {
+    #[key]
+    #[column(pg_type = "uuid")]
+    pub uuid: String,
+    #[column(nullable = false)]
+    pub label: String,
+}
+
+#[allow(dead_code)]
+#[entity(table = "h6_spec_fk_holder")]
+struct FkHolderEntity {
+    #[key]
+    #[column(pg_type = "uuid")]
+    pub uuid: String,
+    #[foreign_key(target = "h6_spec_fk_target")]
+    #[column(pg_type = "uuid", nullable = false)]
+    pub target_uuid: String,
+    #[foreign_key(
+        target = "h6_spec_fk_target",
+        on_delete = "cascade",
+        on_update = "cascade",
+        name = "custom_fk_name"
+    )]
+    #[column(pg_type = "uuid", nullable = true)]
+    pub optional_target_uuid: Option<String>,
+}
+
+// ── item 3: cached/cache_key authoring — zero-wiring cache facts ─────────
+
+#[allow(dead_code)]
+#[entity(table = "h6_spec_cached", cached = 300000)]
+struct CachedEntity {
+    #[key]
+    #[column(pg_type = "uuid")]
+    pub uuid: String,
+    #[cache_key]
+    #[column(nullable = false)]
+    pub code: String,
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// Batch B static meta-shape proofs
+// ════════════════════════════════════════════════════════════════════════
+
+#[test]
+fn foreign_key_minimal_form_resolves_platform_defaults() {
+    let col = FkHolderEntity::META
+        .columns
+        .iter()
+        .find(|c| c.name == "target_uuid")
+        .expect("target_uuid column exists");
+    let fk = col
+        .foreign_key
+        .expect("the foreign_key fact is carried in ColumnMeta");
+    assert_eq!(
+        fk.target, "h6_spec_fk_target",
+        "target is the declared table"
+    );
+    assert!(
+        fk.column.is_none()
+            && fk.on_delete.is_none()
+            && fk.on_update.is_none()
+            && fk.name.is_none(),
+        "the minimal form carries no options — defaults resolve at derivation, never at authoring"
+    );
+}
+
+#[test]
+fn foreign_key_full_form_carries_every_option() {
+    let col = FkHolderEntity::META
+        .columns
+        .iter()
+        .find(|c| c.name == "optional_target_uuid")
+        .expect("optional_target_uuid column exists");
+    let fk = col.foreign_key.expect("fk fact present");
+    assert_eq!(fk.on_delete, Some("cascade"));
+    assert_eq!(fk.on_update, Some("cascade"));
+    assert_eq!(fk.name, Some("custom_fk_name"));
+}
+
+#[test]
+fn foreign_keys_meta_derives_the_persistence_shape_with_ts_defaults() {
+    // the contract: derivation FROM EntityMeta — no hand-written fragment.
+    // TS resolution defaults (entity-decorators.ts:1593-1601): onDelete
+    // restrict, onUpdate no_action, name <table>_<column>_fkey, refColumn
+    // the target key — uuid by platform construction.
+    let fks = primebrick_dal_pg::meta_derivation::foreign_keys_meta(&FkHolderEntity::META);
+    assert_eq!(fks.len(), 2, "both declared fk columns derive");
+    let minimal = fks
+        .iter()
+        .find(|f| obj_get(f, "column").and_then(|c| c.as_str()) == Some("target_uuid"))
+        .expect("the minimal fk derives");
+    assert_eq!(
+        obj_get(minimal, "refTable").and_then(|v| v.as_str()),
+        Some("h6_spec_fk_target")
+    );
+    assert_eq!(
+        obj_get(minimal, "refColumn").and_then(|v| v.as_str()),
+        Some("uuid"),
+        "the referenced column defaults to the target key — uuid by platform construction"
+    );
+    assert_eq!(
+        obj_get(minimal, "onDelete").and_then(|v| v.as_str()),
+        Some("restrict"),
+        "TS default onDelete restrict"
+    );
+    assert_eq!(
+        obj_get(minimal, "onUpdate").and_then(|v| v.as_str()),
+        Some("no_action"),
+        "TS default onUpdate no_action"
+    );
+    assert_eq!(
+        obj_get(minimal, "name").and_then(|v| v.as_str()),
+        Some("h6_spec_fk_holder_target_uuid_fkey"),
+        "TS default name <table>_<column>_fkey"
+    );
+    let custom = fks
+        .iter()
+        .find(|f| obj_get(f, "column").and_then(|c| c.as_str()) == Some("optional_target_uuid"))
+        .expect("the custom fk derives");
+    assert_eq!(
+        obj_get(custom, "onDelete").and_then(|v| v.as_str()),
+        Some("cascade")
+    );
+    assert_eq!(
+        obj_get(custom, "name").and_then(|v| v.as_str()),
+        Some("custom_fk_name"),
+        "the authored name override wins over the pattern"
+    );
+}
+
+#[test]
+fn foreign_key_ddl_end_to_end_through_the_governed_pipeline() {
+    // the end-user proof: the macro declaration flows through the SAME
+    // pipeline the golden schema-ddl-generation measures — decl document
+    // derived from the macro meta, never hand-written.
+    let decl = primebrick_dal_pg::meta_derivation::entity_decl_document(&FkHolderEntity::META);
+    let target_decl =
+        primebrick_dal_pg::meta_derivation::entity_decl_document(&FkTargetEntity::META);
+    let ddl = primebrick_dal_pg::schema_diff::emit_patch_from_decls(&[target_decl, decl])
+        .expect("the governed pipeline compiles the derived decls into a patch");
+    assert!(
+        ddl.contains("CONSTRAINT \"h6_spec_fk_holder_target_uuid_fkey\" FOREIGN KEY (\"target_uuid\") REFERENCES \"public\".\"h6_spec_fk_target\" (\"uuid\") ON DELETE RESTRICT ON UPDATE NO ACTION"),
+        "the minimal fk emits the golden-shape DDL byte — got:
+{ddl}"
+    );
+    assert!(
+        ddl.contains("CONSTRAINT \"custom_fk_name\" FOREIGN KEY (\"optional_target_uuid\") REFERENCES \"public\".\"h6_spec_fk_target\" (\"uuid\") ON DELETE CASCADE ON UPDATE CASCADE"),
+        "the custom fk emits the authored actions — got:
+{ddl}"
+    );
+}
+
+#[test]
+fn cached_entity_carries_the_ttl_fact() {
+    let cache = CachedEntity::META
+        .cache
+        .expect("cached = <ms> lands the cache facet in EntityMeta");
+    assert_eq!(
+        cache.ttl_ms,
+        Some(300_000),
+        "the derivation reads the ttl fact, never manual wiring"
+    );
+    // entities without the facet carry None — the absent form is distinct
+    // from the bare @Cached() no-expiry form
+    assert!(
+        FkHolderEntity::META.cache.is_none(),
+        "absent cache facet is None — never confusable with bare @Cached()"
+    );
+}
+
+#[test]
+fn cache_key_marks_exactly_one_column() {
+    let marked: Vec<_> = CachedEntity::META
+        .columns
+        .iter()
+        .filter(|c| c.cache_key)
+        .collect();
+    assert_eq!(marked.len(), 1, "exactly one cache_key column");
+    assert_eq!(marked[0].name, "code");
+    // entities without the attribute carry zero marks — the absent form
+    for c in FkHolderEntity::META.columns {
+        assert!(!c.cache_key, "cache_key defaults false everywhere");
+    }
+}
+
 // ════════════════════════════════════════════════════════════════════════
 // Runtime emission proofs — the live-PG behavioral contract.
 // ════════════════════════════════════════════════════════════════════════
