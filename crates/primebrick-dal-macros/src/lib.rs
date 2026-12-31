@@ -65,8 +65,7 @@ fn has_flag(meta: &[Meta], key: &str) -> bool {
         .any(|m| matches!(m, Meta::Path(p) if p.is_ident(key)))
 }
 
-const ENTITY_ARGS: &str =
-    "table, schema, auditable, deletable, audit_trail, audit_retention, public_entity";
+const ENTITY_ARGS: &str = "table, schema, auditable, deletable, audit_trail, audit_retention, \n    public_entity, events, events_except, clonable, cached, relation";
 
 /// Syntactic type shape of one struct field: the unwrapped type (Option
 /// stripped) and the nullability the type system itself carries.
@@ -257,6 +256,11 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
         "audit_trail",
         "audit_retention",
         "public_entity",
+        "events",
+        "events_except",
+        "clonable",
+        "cached",
+        "relation",
     ];
     for m in &top {
         let path = match m {
@@ -291,6 +295,102 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
     let audit_trail = has_flag(&top, "audit_trail");
     let public_entity = has_flag(&top, "public_entity");
     let audit_retention = nv_str(&top, "audit_retention").map(|s| s.value());
+    // RS-H6 item 1 — emission control authoring (mirror of the reference
+    // `@Entity(…, {events})`): `events = false` silences the entity,
+    // `events_except = "create,delete"` silences the listed write actions.
+    // Mutually exclusive — declaring both is an authoring contradiction.
+    let clonable = has_flag(&top, "clonable");
+    let events_false = nv_bool(&top, "events") == Some(false);
+    if nv_bool(&top, "events") == Some(true) {
+        errors.push(
+            syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "events = true is not in the authoring vocabulary — emitting is the default                  by design; the flag exists only to opt OUT (events = false) or to except                  actions (events_except = \"…\")",
+            )
+            .to_compile_error(),
+        );
+    }
+    let events_except: Vec<String> = nv_str(&top, "events_except")
+        .map(|s| {
+            s.value()
+                .split(',')
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if events_false && !events_except.is_empty() {
+        errors.push(
+            syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "events = false and events_except contradict each other — silencing the whole                  entity already covers every action; declare one or the other",
+            )
+            .to_compile_error(),
+        );
+    }
+    // RS-H6 item 5 — relation authoring mirror of the reference `@Relation`
+    // (entity-decorators.ts:1299-1305): parent_field/child_field mandatory,
+    // type_field and hierarchical optional. The ends-must-be-@Ref validation
+    // the reference runs at meta-read time runs here at COMPILE time — the
+    // macro sees every declared field and its ref_entity marker.
+    let mut rel_parent: Option<String> = None;
+    let mut rel_child: Option<String> = None;
+    let mut rel_type: Option<String> = None;
+    let mut rel_hierarchical = false;
+    for m in &top {
+        if let Meta::List(l) = m
+            && l.path.is_ident("relation")
+        {
+            let nested: Vec<Meta> =
+                match l.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) {
+                    Ok(p) => p.into_iter().collect(),
+                    Err(e) => return e.to_compile_error().into(),
+                };
+            rel_parent = nv_str(&nested, "parent_field").map(|s| s.value());
+            rel_child = nv_str(&nested, "child_field").map(|s| s.value());
+            rel_type = nv_str(&nested, "type_field").map(|s| s.value());
+            rel_hierarchical = has_flag(&nested, "hierarchical");
+        }
+    }
+    let relation_declared = rel_parent.is_some() || rel_child.is_some() || rel_type.is_some();
+    if relation_declared && (rel_parent.is_none() || rel_child.is_none()) {
+        errors.push(
+            syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "relation requires both parent_field = \"…\" and child_field = \"…\" — an edge needs two distinct ends (entity-decorators.ts:1282-1298)",
+            )
+            .to_compile_error(),
+        );
+    }
+    if let (Some(p), Some(c)) = (&rel_parent, &rel_child)
+        && p == c
+    {
+        errors.push(
+            syn::Error::new(
+                proc_macro2::Span::call_site(),
+                format!(
+                    "relation parent_field and child_field both name \"{p}\" — an edge needs two distinct ends"
+                ),
+            )
+            .to_compile_error(),
+        );
+    }
+
+    // RS-H6 item 3 — cache authoring mirror of the reference `@Cached(ttl)`
+    // (cache-decorators.ts:53-60): the ttl is mandatory when the facet is
+    // declared, must be positive — zero/negative ttls are a compile error,
+    // exactly like the reference throw at class-eval time.
+    let cached_flag = has_flag(&top, "cached");
+    let cached_ttl: Option<u32> = nv_u32(&top, "cached");
+    if cached_ttl == Some(0) {
+        errors.push(
+            syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "cached = 0 is not in the authoring vocabulary — the reference @Cached throws                  on non-positive ttl; declare a positive millisecond ttl",
+            )
+            .to_compile_error(),
+        );
+    }
 
     let mut item_struct = match syn::parse::<ItemStruct>(input) {
         Ok(s) => s,
@@ -301,6 +401,8 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
     // ── per-field vocabulary consumption ────────────────────────────────
     let mut declared: Vec<proc_macro2::TokenStream> = Vec::new();
     let mut calculated: Vec<proc_macro2::TokenStream> = Vec::new();
+    let mut declared_column_names_cache_key: Vec<String> = Vec::new();
+    let mut declared_ref_fields: Vec<String> = Vec::new();
     if let syn::Fields::Named(fields) = &mut item_struct.fields {
         for field in &mut fields.named {
             let Some(ident) = field.ident.clone() else {
@@ -322,6 +424,13 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
             let mut default_sql: Option<String> = None;
             let mut write_mode: Option<String> = None;
             let mut cast_in_join: Option<String> = None;
+            let mut depends_on: Option<String> = None;
+            let mut cache_key = false;
+            let mut fk_target: Option<String> = None;
+            let mut fk_column: Option<String> = None;
+            let mut fk_on_delete: Option<String> = None;
+            let mut fk_on_update: Option<String> = None;
+            let mut fk_name: Option<String> = None;
             let mut ref_entity: Option<String> = None;
             let mut audit: Option<String> = None;
             let mut deletable: Option<String> = None;
@@ -340,10 +449,12 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
             let mut calculated_sql_name: Option<String> = None;
             let mut calculated_nullable = false;
 
-            const FIELD_ATTRS: [&str; 15] = [
+            const FIELD_ATTRS: [&str; 17] = [
                 "key",
                 "unique",
                 "column",
+                "foreign_key",
+                "cache_key",
                 "ref_entity",
                 "calculated",
                 "not_column",
@@ -392,7 +503,59 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
                         default_sql = nv_str(&nested, "default_sql").map(|s| s.value());
                         write_mode = nv_str(&nested, "write_mode").map(|s| s.value());
                         cast_in_join = nv_str(&nested, "cast_in_join").map(|s| s.value());
+                        depends_on = nv_str(&nested, "depends_on").map(|s| s.value());
                     }
+                } else if attr.path().is_ident("foreign_key") {
+                    // RS-H6 item 2 — the physical REFERENCES declaration, mirror of
+                    // the reference `@ForeignKey(() => Target, opts)`: target names
+                    // the referenced TABLE (the rust lane resolution contract — the
+                    // TS lazy thunk reads the target class META, the rust decl
+                    // pipeline is table-centric by golden contract).
+                    if let Ok(nested) =
+                        attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                    {
+                        let nested: Vec<Meta> = nested.into_iter().collect();
+                        fk_target = nv_str(&nested, "target").map(|s| s.value());
+                        fk_column = nv_str(&nested, "column").map(|s| s.value());
+                        fk_on_delete = nv_str(&nested, "on_delete").map(|s| s.value());
+                        fk_on_update = nv_str(&nested, "on_update").map(|s| s.value());
+                        fk_name = nv_str(&nested, "name").map(|s| s.value());
+                        const FK_ACTIONS: [&str; 5] = [
+                            "restrict",
+                            "cascade",
+                            "set_null",
+                            "set_default",
+                            "no_action",
+                        ];
+                        for (val, label) in
+                            [(&fk_on_delete, "on_delete"), (&fk_on_update, "on_update")]
+                        {
+                            if let Some(v) = val
+                                && !FK_ACTIONS.contains(&v.as_str())
+                            {
+                                errors.push(
+                                    syn::Error::new(
+                                        span,
+                                        format!(
+                                            "foreign_key {label} = \"{v}\" is not in the vocabulary — the reference ForeignKeyAction is: restrict, cascade, set_null, set_default, no_action"
+                                        ),
+                                    )
+                                    .to_compile_error(),
+                                );
+                            }
+                        }
+                        if fk_target.is_none() {
+                            errors.push(
+                                syn::Error::new(
+                                    span,
+                                    "foreign_key requires target = \"<table>\" — the referenced table is never defaulted",
+                                )
+                                .to_compile_error(),
+                            );
+                        }
+                    }
+                } else if attr.path().is_ident("cache_key") {
+                    cache_key = true;
                 } else if attr.path().is_ident("ref_entity") {
                     if let Ok(lit) = attr.parse_args::<LitStr>() {
                         ref_entity = Some(lit.value());
@@ -574,6 +737,12 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
                 default_sql = Some("uuidv7()".to_string());
             }
 
+            if cache_key {
+                declared_column_names_cache_key.push(fname.clone());
+            }
+            if ref_entity.is_some() {
+                declared_ref_fields.push(fname.clone());
+            }
             declared.push(build_column_tokens(ColumnInputs {
                 fname,
                 sql_name,
@@ -600,7 +769,64 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
                 retention,
                 index,
                 cast_in_join,
+                depends_on,
+                cache_key,
+                fk_target,
+                fk_column,
+                fk_on_delete,
+                fk_on_update,
+                fk_name,
             }));
+        }
+    }
+
+    // RS-H6 item 3 — cache_key uniqueness: the reference surface carries at
+    // most one @CacheKey property; two marked columns are an authoring
+    // contradiction the composition cannot resolve — compile error.
+    let cache_key_marks = declared_column_names_cache_key.len();
+    if cache_key_marks > 1 {
+        errors.push(
+            syn::Error::new(
+                proc_macro2::Span::call_site(),
+                format!(
+                    "cache_key is declared on {cache_key_marks} columns — the reference @CacheKey surface is singular; mark exactly one column"
+                ),
+            )
+            .to_compile_error(),
+        );
+    }
+
+    // RS-H6 item 5 — the relation ends must resolve to declared ref fields:
+    // the reference validates this at meta-read time (entity-decorators.ts
+    // :2203-2210), the macro promotes the same contract to compile time.
+    if relation_declared {
+        for (maybe_field, role) in [(&rel_parent, "parent_field"), (&rel_child, "child_field")] {
+            if let Some(f) = maybe_field
+                && !declared_ref_fields.iter().any(|d| d == f)
+            {
+                errors.push(
+                    syn::Error::new(
+                        proc_macro2::Span::call_site(),
+                        format!(
+                            "relation {role} \"{f}\" must name a declared field carrying #[ref_entity] — relation ends are entity references by definition"
+                        ),
+                    )
+                    .to_compile_error(),
+                );
+            }
+        }
+        if let Some(t) = &rel_type
+            && !declared_ref_fields.iter().any(|d| d == t)
+        {
+            errors.push(
+                syn::Error::new(
+                    proc_macro2::Span::call_site(),
+                    format!(
+                        "relation type_field \"{t}\" must name a declared field carrying #[ref_entity] — the type vocabulary is an entity reference by definition"
+                    ),
+                )
+                .to_compile_error(),
+            );
         }
     }
 
@@ -678,6 +904,13 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
                     retention: None,
                     index: None,
                     cast_in_join: None,
+                    depends_on: None,
+                    cache_key: false,
+                    fk_target: None,
+                    fk_column: None,
+                    fk_on_delete: None,
+                    fk_on_update: None,
+                    fk_name: None,
                 }));
             }
         }
@@ -718,13 +951,122 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
                     retention: None,
                     index: None,
                     cast_in_join: None,
+                    depends_on: None,
+                    cache_key: false,
+                    fk_target: None,
+                    fk_column: None,
+                    fk_on_delete: None,
+                    fk_on_update: None,
+                    fk_name: None,
                 }));
             }
         }
     }
 
+    // ── clonable capability injection (RS-H6 item 7) — the `Clonable`
+    //    mixin mirror (entity-base.ts:82-96): the immutable clone-audit
+    //    triple cloned_from/cloned_at/cloned_by, written once at clone
+    //    time, never user-editable. Struct fields first, then the META
+    //    columns in the same parent-first cascade as auditable/deletable.
+    if clonable && let syn::Fields::Named(fields) = &mut item_struct.fields {
+        fields
+            .named
+            .push(syn::parse_quote!(pub cloned_from: Option<String>));
+        fields
+            .named
+            .push(syn::parse_quote!(pub cloned_at: Option<#instant_ty>));
+        fields
+            .named
+            .push(syn::parse_quote!(pub cloned_by: Option<String>));
+        for (n, pg, refr) in [
+            ("cloned_from", "uuid", None),
+            ("cloned_at", "timestamptz", None),
+            ("cloned_by", "text", Some("user_profile")),
+        ] {
+            let facet = match n {
+                "cloned_from" => "CLONED_FROM",
+                "cloned_at" => "CLONED_AT",
+                _ => "CLONED_BY",
+            };
+            capability_columns.push(build_column_tokens(ColumnInputs {
+                fname: n.to_string(),
+                sql_name: None,
+                pg_type: pg.to_string(),
+                nullable: true,
+                key: false,
+                key_generated: None,
+                unique: false,
+                audit: None,
+                deletable: None,
+                ref_entity: refr.map(str::to_string),
+                default_sql: None,
+                length: None,
+                precision: None,
+                scale: None,
+                write_mode: None,
+                clone_facet: Some(facet.to_string()),
+                sequence: None,
+                iana_of: None,
+                field_secured: false,
+                secured_hot: false,
+                personal_data: false,
+                partition: None,
+                retention: None,
+                index: None,
+                cast_in_join: None,
+                depends_on: None,
+                cache_key: false,
+                fk_target: None,
+                fk_column: None,
+                fk_on_delete: None,
+                fk_on_update: None,
+                fk_name: None,
+            }));
+        }
+    }
+
     let errors_tokens: Vec<proc_macro2::TokenStream> = errors;
     let audit_retention_tokens = opt_str_tokens(&audit_retention);
+    let relation_tokens: proc_macro2::TokenStream =
+        if let (Some(p), Some(c)) = (&rel_parent, &rel_child) {
+            let p_lit = syn::LitStr::new(p, proc_macro2::Span::call_site());
+            let c_lit = syn::LitStr::new(c, proc_macro2::Span::call_site());
+            let t_tokens = opt_str_tokens(&rel_type);
+            quote!(
+                Some(::primebrick_dal_pg::meta::RelationMeta {
+                    parent_field: #p_lit,
+                    child_field: #c_lit,
+                    type_field: #t_tokens,
+                    hierarchical: #rel_hierarchical,
+                })
+            )
+        } else {
+            quote!(None)
+        };
+
+    let cache_tokens: proc_macro2::TokenStream = match (cached_flag, cached_ttl) {
+        (true, None) => {
+            quote!(Some(::primebrick_dal_pg::meta::CacheMeta { ttl_ms: None }))
+        }
+        (_, Some(ms)) => {
+            quote!(Some(::primebrick_dal_pg::meta::CacheMeta { ttl_ms: Some(#ms) }))
+        }
+        _ => quote!(None),
+    };
+
+    // RS-H6 item 1 — the emission-control tokens: default Emitting,
+    // `events = false` Silenced, `events_except` the verbatim action list.
+    let events_tokens: proc_macro2::TokenStream = if events_false {
+        quote!(::primebrick_dal_pg::meta::EventsMeta::Silenced)
+    } else if events_except.is_empty() {
+        quote!(::primebrick_dal_pg::meta::EventsMeta::Emitting)
+    } else {
+        let actions = events_except.iter().map(|a| {
+            let lit = syn::LitStr::new(a, proc_macro2::Span::call_site());
+            quote!(#lit)
+        });
+        quote!(::primebrick_dal_pg::meta::EventsMeta::Except(&[#(#actions),*]))
+    };
 
     let expanded = quote! {
         #item_struct
@@ -742,6 +1084,10 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
                     audit_trail: #audit_trail,
                     audit_retention: #audit_retention_tokens,
                     public_entity: #public_entity,
+                    events: #events_tokens,
+                    clonable: #clonable,
+                    cache: #cache_tokens,
+                    relation: #relation_tokens,
                     columns: &[#(#capability_columns,)* #(#declared),*],
                     calculated: &[#(#calculated),*],
                 };
@@ -780,6 +1126,13 @@ struct ColumnInputs {
     retention: Option<String>,
     index: Option<IndexTuple>,
     cast_in_join: Option<String>,
+    depends_on: Option<String>,
+    cache_key: bool,
+    fk_target: Option<String>,
+    fk_column: Option<String>,
+    fk_on_delete: Option<String>,
+    fk_on_update: Option<String>,
+    fk_name: Option<String>,
 }
 
 fn opt_str_tokens(v: &Option<String>) -> proc_macro2::TokenStream {
@@ -858,6 +1211,27 @@ fn build_column_tokens(c: ColumnInputs) -> proc_macro2::TokenStream {
         None => quote!(None),
     };
     let cast_in_join = opt_str_tokens(&c.cast_in_join);
+    let depends_on = opt_str_tokens(&c.depends_on);
+    let cache_key = c.cache_key;
+    let foreign_key_tokens: proc_macro2::TokenStream = match &c.fk_target {
+        None => quote!(None),
+        Some(t) => {
+            let target = syn::LitStr::new(t, proc_macro2::Span::call_site());
+            let column = opt_str_tokens(&c.fk_column);
+            let on_delete = opt_str_tokens(&c.fk_on_delete);
+            let on_update = opt_str_tokens(&c.fk_on_update);
+            let name = opt_str_tokens(&c.fk_name);
+            quote!(
+                Some(::primebrick_dal_pg::meta::ForeignKeyMeta {
+                    target: #target,
+                    column: #column,
+                    on_delete: #on_delete,
+                    on_update: #on_update,
+                    name: #name,
+                })
+            )
+        }
+    };
     quote! {
         ::primebrick_dal_pg::meta::ColumnMeta {
             name: #sql_name,
@@ -885,6 +1259,9 @@ fn build_column_tokens(c: ColumnInputs) -> proc_macro2::TokenStream {
             retention: #retention,
             index: #index,
             cast_in_join: #cast_in_join,
+            depends_on: #depends_on,
+            cache_key: #cache_key,
+            foreign_key: #foreign_key_tokens,
         }
     }
 }

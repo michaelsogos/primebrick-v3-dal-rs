@@ -501,7 +501,11 @@ impl<'a> EntityService<'a> {
         // HAVING a trail (deferred-transaction.ts:949 + entity-service.ts
         // doc :202-208). In rust the recursion is impossible by construction
         // (write_audit_row writes through the raw conn, never the service
-        // layer), so no gate exists here at all.
+        // layer). RS-H6 item 1 closes the opt-out half: the entity-level
+        // `events` authoring flag gates exactly like the reference.
+        if !crate::meta::events_enabled(&self.entity.events, action) {
+            return;
+        }
         let Some(port) = &self.event_port else { return };
         let norm = |row: &Option<OrderedObject>| -> Value {
             match row {

@@ -118,6 +118,11 @@ pub struct WriteEntityMeta {
     pub columns: Vec<WriteColumn>,
     pub domain_order: Vec<String>,
     pub audit_trail: bool,
+    /// RS-H6 item 1 — the emission control fact, propagated from the
+    /// authoring meta: the governed write path's emission gate reads it
+    /// exactly like the reference reads `op.meta.events`
+    /// (deferred-transaction.ts:950).
+    pub events: crate::meta::EventsMeta,
 }
 
 impl WriteEntityMeta {
@@ -275,6 +280,7 @@ pub fn write_meta_from_entity(meta: &EntityMeta) -> WriteEntityMeta {
         columns,
         domain_order,
         audit_trail: meta.audit_trail,
+        events: meta.events,
     }
 }
 
