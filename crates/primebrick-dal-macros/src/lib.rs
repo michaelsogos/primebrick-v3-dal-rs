@@ -65,7 +65,7 @@ fn has_flag(meta: &[Meta], key: &str) -> bool {
         .any(|m| matches!(m, Meta::Path(p) if p.is_ident(key)))
 }
 
-const ENTITY_ARGS: &str = "table, schema, auditable, deletable, audit_trail, audit_retention, \n    public_entity, events, events_except, clonable, cached";
+const ENTITY_ARGS: &str = "table, schema, auditable, deletable, audit_trail, audit_retention, \n    public_entity, events, events_except, clonable, cached, relation";
 
 /// Syntactic type shape of one struct field: the unwrapped type (Option
 /// stripped) and the nullability the type system itself carries.
@@ -260,6 +260,7 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
         "events_except",
         "clonable",
         "cached",
+        "relation",
     ];
     for m in &top {
         let path = match m {
@@ -327,6 +328,54 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
             .to_compile_error(),
         );
     }
+    // RS-H6 item 5 — relation authoring mirror of the reference `@Relation`
+    // (entity-decorators.ts:1299-1305): parent_field/child_field mandatory,
+    // type_field and hierarchical optional. The ends-must-be-@Ref validation
+    // the reference runs at meta-read time runs here at COMPILE time — the
+    // macro sees every declared field and its ref_entity marker.
+    let mut rel_parent: Option<String> = None;
+    let mut rel_child: Option<String> = None;
+    let mut rel_type: Option<String> = None;
+    let mut rel_hierarchical = false;
+    for m in &top {
+        if let Meta::List(l) = m
+            && l.path.is_ident("relation")
+        {
+            let nested: Vec<Meta> =
+                match l.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) {
+                    Ok(p) => p.into_iter().collect(),
+                    Err(e) => return e.to_compile_error().into(),
+                };
+            rel_parent = nv_str(&nested, "parent_field").map(|s| s.value());
+            rel_child = nv_str(&nested, "child_field").map(|s| s.value());
+            rel_type = nv_str(&nested, "type_field").map(|s| s.value());
+            rel_hierarchical = has_flag(&nested, "hierarchical");
+        }
+    }
+    let relation_declared = rel_parent.is_some() || rel_child.is_some() || rel_type.is_some();
+    if relation_declared && (rel_parent.is_none() || rel_child.is_none()) {
+        errors.push(
+            syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "relation requires both parent_field = \"…\" and child_field = \"…\" — an edge needs two distinct ends (entity-decorators.ts:1282-1298)",
+            )
+            .to_compile_error(),
+        );
+    }
+    if let (Some(p), Some(c)) = (&rel_parent, &rel_child)
+        && p == c
+    {
+        errors.push(
+            syn::Error::new(
+                proc_macro2::Span::call_site(),
+                format!(
+                    "relation parent_field and child_field both name \"{p}\" — an edge needs two distinct ends"
+                ),
+            )
+            .to_compile_error(),
+        );
+    }
+
     // RS-H6 item 3 — cache authoring mirror of the reference `@Cached(ttl)`
     // (cache-decorators.ts:53-60): the ttl is mandatory when the facet is
     // declared, must be positive — zero/negative ttls are a compile error,
@@ -353,6 +402,7 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
     let mut declared: Vec<proc_macro2::TokenStream> = Vec::new();
     let mut calculated: Vec<proc_macro2::TokenStream> = Vec::new();
     let mut declared_column_names_cache_key: Vec<String> = Vec::new();
+    let mut declared_ref_fields: Vec<String> = Vec::new();
     if let syn::Fields::Named(fields) = &mut item_struct.fields {
         for field in &mut fields.named {
             let Some(ident) = field.ident.clone() else {
@@ -690,6 +740,9 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
             if cache_key {
                 declared_column_names_cache_key.push(fname.clone());
             }
+            if ref_entity.is_some() {
+                declared_ref_fields.push(fname.clone());
+            }
             declared.push(build_column_tokens(ColumnInputs {
                 fname,
                 sql_name,
@@ -741,6 +794,40 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
             )
             .to_compile_error(),
         );
+    }
+
+    // RS-H6 item 5 — the relation ends must resolve to declared ref fields:
+    // the reference validates this at meta-read time (entity-decorators.ts
+    // :2203-2210), the macro promotes the same contract to compile time.
+    if relation_declared {
+        for (maybe_field, role) in [(&rel_parent, "parent_field"), (&rel_child, "child_field")] {
+            if let Some(f) = maybe_field
+                && !declared_ref_fields.iter().any(|d| d == f)
+            {
+                errors.push(
+                    syn::Error::new(
+                        proc_macro2::Span::call_site(),
+                        format!(
+                            "relation {role} \"{f}\" must name a declared field carrying #[ref_entity] — relation ends are entity references by definition"
+                        ),
+                    )
+                    .to_compile_error(),
+                );
+            }
+        }
+        if let Some(t) = &rel_type
+            && !declared_ref_fields.iter().any(|d| d == t)
+        {
+            errors.push(
+                syn::Error::new(
+                    proc_macro2::Span::call_site(),
+                    format!(
+                        "relation type_field \"{t}\" must name a declared field carrying #[ref_entity] — the type vocabulary is an entity reference by definition"
+                    ),
+                )
+                .to_compile_error(),
+            );
+        }
     }
 
     // ── capability injection — auditable then deletable, the parent-first
@@ -940,6 +1027,23 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
 
     let errors_tokens: Vec<proc_macro2::TokenStream> = errors;
     let audit_retention_tokens = opt_str_tokens(&audit_retention);
+    let relation_tokens: proc_macro2::TokenStream =
+        if let (Some(p), Some(c)) = (&rel_parent, &rel_child) {
+            let p_lit = syn::LitStr::new(p, proc_macro2::Span::call_site());
+            let c_lit = syn::LitStr::new(c, proc_macro2::Span::call_site());
+            let t_tokens = opt_str_tokens(&rel_type);
+            quote!(
+                Some(::primebrick_dal_pg::meta::RelationMeta {
+                    parent_field: #p_lit,
+                    child_field: #c_lit,
+                    type_field: #t_tokens,
+                    hierarchical: #rel_hierarchical,
+                })
+            )
+        } else {
+            quote!(None)
+        };
+
     let cache_tokens: proc_macro2::TokenStream = match (cached_flag, cached_ttl) {
         (true, None) => {
             quote!(Some(::primebrick_dal_pg::meta::CacheMeta { ttl_ms: None }))
@@ -983,6 +1087,7 @@ pub fn entity(args: TokenStream, input: TokenStream) -> TokenStream {
                     events: #events_tokens,
                     clonable: #clonable,
                     cache: #cache_tokens,
+                    relation: #relation_tokens,
                     columns: &[#(#capability_columns,)* #(#declared),*],
                     calculated: &[#(#calculated),*],
                 };

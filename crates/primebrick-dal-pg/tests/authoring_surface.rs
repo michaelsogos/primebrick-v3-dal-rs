@@ -427,6 +427,160 @@ fn cache_key_marks_exactly_one_column() {
     }
 }
 
+// ── item 5: relation authoring — the directed parent→child edge entity ───
+
+#[allow(dead_code)]
+#[entity(
+    table = "h6_spec_customer_link",
+    relation(
+        parent_field = "parent_uuid",
+        child_field = "child_uuid",
+        type_field = "type_uuid"
+    )
+)]
+struct CustomerLinkEntity {
+    #[key]
+    #[column(pg_type = "uuid")]
+    pub uuid: String,
+    #[ref_entity("customer")]
+    #[column(pg_type = "uuid", nullable = false)]
+    pub parent_uuid: String,
+    #[ref_entity("customer")]
+    #[column(pg_type = "uuid", nullable = false)]
+    pub child_uuid: String,
+    #[ref_entity("link_type")]
+    #[column(pg_type = "uuid", nullable = false)]
+    pub type_uuid: String,
+}
+
+#[test]
+fn relation_facet_lands_in_entity_meta() {
+    let rel = CustomerLinkEntity::META
+        .relation
+        .expect("the relation facet is carried in EntityMeta");
+    assert_eq!(rel.parent_field, "parent_uuid");
+    assert_eq!(rel.child_field, "child_uuid");
+    assert_eq!(rel.type_field, Some("type_uuid"));
+    assert!(
+        !rel.hierarchical,
+        "hierarchical is opt-in — absent means false"
+    );
+}
+
+#[test]
+fn relation_ends_serve_immutable_through_the_merge() {
+    // the end-user truth: the SERVED meta freezes the two ends — repointing
+    // an edge is delete+create, and the FE reads the fact from the column.
+    let fragment_json = r#"{
+      "entity": "customer_link",
+      "columns": [
+        {"key": "parent_uuid", "label_key": "x.parent", "type": "ref", "order": 10},
+        {"key": "child_uuid", "label_key": "x.child", "type": "ref", "order": 20},
+        {"key": "type_uuid", "label_key": "x.type", "type": "ref", "order": 30}
+      ]
+    }"#;
+    let fragment = ext_json_parse(fragment_json).expect("fragment parses");
+    let served = with_column_constraints(&fragment, &CustomerLinkEntity::META)
+        .expect("merge of a well-formed fragment");
+    let columns = obj_get(&served, "columns")
+        .and_then(|c| c.as_array())
+        .expect("columns array");
+    for end in ["parent_uuid", "child_uuid"] {
+        let col = columns
+            .iter()
+            .find(|c| obj_get(c, "key").and_then(|k| k.as_str()) == Some(end))
+            .unwrap_or_else(|| panic!("{end} is served"));
+        assert_eq!(
+            obj_get(col, "immutable").and_then(|v| v.as_bool()),
+            Some(true),
+            "{end} serves immutable — the class fact, never authored"
+        );
+    }
+    // the type field is NOT an end — it stays mutable
+    let type_col = columns
+        .iter()
+        .find(|c| obj_get(c, "key").and_then(|k| k.as_str()) == Some("type_uuid"))
+        .expect("type_uuid served");
+    assert!(
+        obj_get(type_col, "immutable").is_none(),
+        "type_field is not an end — no immutable derivation on it"
+    );
+}
+
+#[test]
+fn authored_immutable_on_a_relation_end_is_rejected_as_drift() {
+    let fragment_json = r#"{
+      "entity": "customer_link",
+      "columns": [
+        {"key": "parent_uuid", "label_key": "x.parent", "type": "ref", "order": 10, "immutable": true},
+        {"key": "child_uuid", "label_key": "x.child", "type": "ref", "order": 20}
+      ]
+    }"#;
+    let fragment = ext_json_parse(fragment_json).expect("fragment parses");
+    let err = with_column_constraints(&fragment, &CustomerLinkEntity::META).expect_err(
+        "authored immutable on a relation end must be rejected — the facet owns end mutability",
+    );
+    assert!(
+        err.message.contains("owns end mutability"),
+        "the drift error is the reference contract — got: {}",
+        err.message
+    );
+}
+
+#[test]
+fn relation_pair_unique_index_derives_in_the_ddl_end_to_end() {
+    // the end-user truth: the macro declaration flows through the governed
+    // migration pipeline — the DDL carries the unordered-pair unique index
+    // byte-exactly as the reference derives it (entity-decorators.ts:2218-2225).
+    let decl = primebrick_dal_pg::meta_derivation::entity_decl_document(&CustomerLinkEntity::META);
+    let ddl = primebrick_dal_pg::schema_diff::emit_patch_from_decls(&[decl])
+        .expect("the pipeline compiles the derived decl");
+    assert!(
+        ddl.contains("h6_spec_customer_link_pair_uq"),
+        "the pair index carries the <table>_pair_uq name — got:
+{ddl}"
+    );
+    assert!(
+        ddl.contains("LEAST(parent_uuid, child_uuid)"),
+        "the LEAST expression key — got:
+{ddl}"
+    );
+    assert!(
+        ddl.contains("GREATEST(parent_uuid, child_uuid)"),
+        "the GREATEST expression key — got:
+{ddl}"
+    );
+    assert!(
+        ddl.contains("UNIQUE"),
+        "the index is a unique constraint — the atomic duplicate rejection"
+    );
+}
+
+#[test]
+fn relation_facet_value_is_the_sdk_consumer_byte() {
+    // the SDK wiring proof: the facet the router spreads into the served
+    // meta derives from the macro meta in one call — never hand-assembled.
+    let facet = primebrick_dal_pg::meta_derivation::relation_facet_value(&CustomerLinkEntity::META)
+        .expect("the facet derives");
+    assert_eq!(
+        obj_get(&facet, "parent_field").and_then(|v| v.as_str()),
+        Some("parent_uuid")
+    );
+    assert_eq!(
+        obj_get(&facet, "child_field").and_then(|v| v.as_str()),
+        Some("child_uuid")
+    );
+    assert_eq!(
+        obj_get(&facet, "type_field").and_then(|v| v.as_str()),
+        Some("type_uuid")
+    );
+    // entities without the facet derive nothing — the conditional spread
+    assert!(
+        primebrick_dal_pg::meta_derivation::relation_facet_value(&FkHolderEntity::META).is_none(),
+        "no facet — the router spread stays absent"
+    );
+}
+
 // ════════════════════════════════════════════════════════════════════════
 // Runtime emission proofs — the live-PG behavioral contract.
 // ════════════════════════════════════════════════════════════════════════

@@ -472,6 +472,17 @@ pub enum EventsSpec {
     Except(Vec<String>),
 }
 
+/// The `@Relation` facet carried through the pipeline — property keys, exactly
+/// like the reference facet; the derivation resolves them to sql names via
+/// the column registrations (entity-decorators.ts:2203-2222).
+#[derive(Debug, Clone)]
+pub struct RelationSpec {
+    pub parent_field: String,
+    pub child_field: String,
+    pub type_field: Option<String>,
+    pub hierarchical: bool,
+}
+
 pub struct EntitySpec {
     pub table_name: String,
     pub table_schema: String,
@@ -483,6 +494,7 @@ pub struct EntitySpec {
     pub partition_child_of: Option<PartitionChildOfSpec>,
     pub audit_trail: bool,
     pub events: EventsSpec,
+    pub relation: Option<RelationSpec>,
 }
 
 #[derive(Debug, Clone)]
@@ -619,6 +631,7 @@ pub fn materialize_decl(doc: &Value) -> Result<EntitySpec, DeriveError> {
         partition_child_of: None,
         audit_trail: false,
         events: EventsSpec::Absent,
+        relation: None,
     };
 
     let empty_cols = Vec::new();
@@ -1005,6 +1018,32 @@ pub fn materialize_decl(doc: &Value) -> Result<EntitySpec, DeriveError> {
                 name: fk_name,
             });
         }
+    }
+
+    // @Relation — the facet travels as property keys; resolution to sql
+    // names is the derivation's job, exactly like the reference
+    // (entity-decorators.ts:2203-2222). Additive wire key, absent in every
+    // golden fixture.
+    if let Some(rel_val) = present(obj_get(doc, "relation")) {
+        let parent = present(obj_get(rel_val, "parent_field"))
+            .and_then(wire_str)
+            .unwrap_or_default();
+        let child = present(obj_get(rel_val, "child_field"))
+            .and_then(wire_str)
+            .unwrap_or_default();
+        if parent.is_empty() || child.is_empty() {
+            return type_err(
+                "@Relation requires parent_field and child_field — an edge needs two distinct ends",
+            );
+        }
+        spec.relation = Some(RelationSpec {
+            parent_field: parent,
+            child_field: child,
+            type_field: present(obj_get(rel_val, "type_field")).and_then(wire_str),
+            hierarchical: present(obj_get(rel_val, "hierarchical"))
+                .and_then(wire_bool)
+                .unwrap_or(false),
+        });
     }
 
     // class-level @UniqueIndex specs
@@ -2299,6 +2338,53 @@ pub fn derive_persistence_meta(spec: &EntitySpec) -> Result<Value, DeriveError> 
             ),
         ));
     }
+    // ── @Relation derived pair-unique index (RS-H6 item 5) ─────────────
+    // Byte-mirror of the reference derivation (entity-decorators.ts:2192-2227):
+    // UNIQUE(LEAST(p,c), GREATEST(p,c), type?) rejects exact duplicates and
+    // direction-reversed duplicates atomically — a reversed insert is a
+    // circular reference, not "the same edge twice", and no check-insert
+    // race exists because the guarantee lives in the index itself.
+    if let Some(rel) = &spec.relation {
+        let ref_sql_for = |prop_key: &str, role: &str| -> Result<String, DeriveError> {
+            let reg = spec.columns.get(prop_key);
+            match reg {
+                Some(r) if r.ref_entity.is_some() => Ok(r.sql_name.clone()),
+                _ => type_err(format!(
+                    "{}: @Relation {role} \"{prop_key}\" must be a column carrying @Ref — relation ends and the type vocabulary are entity references by definition",
+                    spec.class_name
+                )),
+            }
+        };
+        let p_sql = ref_sql_for(&rel.parent_field, "parent_field")?;
+        let c_sql = ref_sql_for(&rel.child_field, "child_field")?;
+        if p_sql == c_sql {
+            return type_err(format!(
+                "{}: @Relation parent_field and child_field resolve to the same column \"{p_sql}\" — an edge needs two distinct ends",
+                spec.class_name
+            ));
+        }
+        let type_columns: Vec<Value> = match &rel.type_field {
+            Some(t) => vec![Value::string(ref_sql_for(t, "type_field")?)],
+            None => Vec::new(),
+        };
+        indexes.push(Value::object(vec![
+            entry_pair(
+                "name",
+                Value::string(format!("{}_pair_uq", spec.table_name)),
+            ),
+            entry_pair(
+                "expressions",
+                Value::Array(vec![
+                    Value::string(format!("LEAST({p_sql}, {c_sql})")),
+                    Value::string(format!("GREATEST({p_sql}, {c_sql})")),
+                ]),
+            ),
+            entry_pair("columns", Value::Array(type_columns)),
+            entry_pair("using", Value::string("btree")),
+            entry_pair("isUnique", Value::Bool(true)),
+        ]));
+    }
+
     if !indexes.is_empty() {
         out.push(entry_pair("indexes", Value::Array(indexes)));
     }
@@ -2416,6 +2502,9 @@ pub fn entity_decl_document(entity: &crate::meta::EntityMeta) -> Value {
         if let Some(d) = col.default_sql {
             obj.push(entry_pair("default_sql", Value::string(d)));
         }
+        if let Some(re) = col.ref_entity {
+            obj.push(entry_pair("ref", Value::string(re)));
+        }
         if let Some(fk) = col.foreign_key {
             let mut fk_obj = vec![entry_pair("table", Value::string(fk.target))];
             if let Some(c) = fk.column {
@@ -2434,9 +2523,43 @@ pub fn entity_decl_document(entity: &crate::meta::EntityMeta) -> Value {
         }
         columns.push(Value::object(obj));
     }
-    Value::object([
+    let mut doc = vec![
         entry_pair("schema", Value::string(entity.schema)),
         entry_pair("table_name", Value::string(entity.table)),
         entry_pair("columns", Value::Array(columns)),
-    ])
+    ];
+    if let Some(rel) = entity.relation {
+        let mut rel_obj = vec![
+            entry_pair("parent_field", Value::string(rel.parent_field)),
+            entry_pair("child_field", Value::string(rel.child_field)),
+        ];
+        if let Some(t) = rel.type_field {
+            rel_obj.push(entry_pair("type_field", Value::string(t)));
+        }
+        if rel.hierarchical {
+            rel_obj.push(entry_pair("hierarchical", Value::Bool(true)));
+        }
+        doc.push(entry_pair("relation", Value::object(rel_obj)));
+    }
+    Value::object(doc)
+}
+
+/// Derive the served `relation` facet wire value from the macro meta — the
+/// byte-verbatim mirror of the reference facet the SDK router spreads into
+/// the served meta (`relation: cfg.service.relationFacet` entity-router.ts
+/// :739). The composition wires `relation_facet` with one call — never a
+/// hand-assembled object that can drift from the declaration.
+pub fn relation_facet_value(entity: &crate::meta::EntityMeta) -> Option<Value> {
+    let rel = entity.relation?;
+    let mut obj = vec![
+        entry_pair("parent_field", Value::string(rel.parent_field)),
+        entry_pair("child_field", Value::string(rel.child_field)),
+    ];
+    if let Some(t) = rel.type_field {
+        obj.push(entry_pair("type_field", Value::string(t)));
+    }
+    if rel.hierarchical {
+        obj.push(entry_pair("hierarchical", Value::Bool(true)));
+    }
+    Some(Value::object(obj))
 }

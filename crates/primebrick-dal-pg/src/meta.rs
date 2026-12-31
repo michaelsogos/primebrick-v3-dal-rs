@@ -80,6 +80,24 @@ pub struct ColumnMeta {
     pub foreign_key: Option<ForeignKeyMeta>,
 }
 
+/// The relation facet carried in `EntityMeta` — mirror of the reference
+/// `RelationFacet` (primebrick-v3-core entity-meta.ts:1398-1403): a directed
+/// parent→child edge entity. Rows are typed arcs between two entity
+/// references, never standalone page entities: no display_field, no pinned
+/// column, the two ends create-set and frozen afterwards (repointing an
+/// edge is delete+create), the unordered-pair unique index derives in the
+/// persistence meta — never authored.
+#[derive(Debug, Clone, Copy)]
+pub struct RelationMeta {
+    pub parent_field: &'static str,
+    pub child_field: &'static str,
+    /// Points at the directional vocabulary dict carrying the forward/
+    /// inverse label pair.
+    pub type_field: Option<&'static str>,
+    /// Opts into deep-cycle (3+ hops, same-type edges) detection on insert.
+    pub hierarchical: bool,
+}
+
 /// The cache facet carried in `EntityMeta` — `ttl_ms: None` is the bare
 /// `@Cached()` form (no expiry, immutable data only), never the absent facet.
 #[derive(Debug, Clone, Copy)]
@@ -198,6 +216,11 @@ pub struct EntityMeta {
     /// The cache plane derivation builds `CacheEntityFacts` from this fact
     /// plus the single `cache_key` column mark — zero manual wiring.
     pub cache: Option<CacheMeta>,
+    /// RS-H6 item 5 — `relation(...)` mirror of the reference `@Relation`
+    /// class decorator: the directed-edge facet. The served meta carries it
+    /// verbatim, the ends serve immutable, the pair-unique index derives —
+    /// every consequence is a derivation, never a manual wiring.
+    pub relation: Option<RelationMeta>,
     pub columns: &'static [ColumnMeta],
     pub calculated: &'static [CalculatedMeta],
 }

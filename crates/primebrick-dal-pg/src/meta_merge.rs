@@ -446,6 +446,16 @@ pub fn with_column_constraints(meta: &Value, entity: &EntityMeta) -> Result<Valu
                 ]),
             );
         }
+        // RS-H6 item 5 — `@Relation` end columns: `immutable` is a class fact
+        // (the facet owns end mutability — ends are create-set, frozen
+        // afterwards; repointing an edge is delete+create). Derived here,
+        // never authored — the drift rejection lives in the validation spine
+        // (column-constraints.ts:353-364).
+        if let Some(rel) = entity.relation
+            && (key == rel.parent_field || key == rel.child_field)
+        {
+            col.insert("immutable", Value::Bool(true));
+        }
         // `@IanaOf` partner — the pair binding is a class fact like the seq
         // binding: the instant column's served meta carries the toggle naming
         // its zone column; never authored by hand (column-constraints.ts:199).
@@ -492,6 +502,20 @@ pub fn with_column_constraints(meta: &Value, entity: &EntityMeta) -> Result<Valu
         }
         let mut col = src.clone();
         let phys = phys_by_key(&key);
+        // RS-H6 item 5 — authored `immutable` on a relation end is drift in
+        // either direction: the facet owns end mutability, the authored
+        // surface must not carry it at all (column-constraints.ts:356-364).
+        if let Some(rel) = entity.relation
+            && (key == rel.parent_field || key == rel.child_field)
+            && src.get("immutable").is_some()
+        {
+            return Err(merge_error(
+                cls,
+                format!(
+                    "column \"{key}\" authors immutable — the relation facet owns end mutability (ends are create-set, frozen afterwards); drop the authored value"
+                ),
+            ));
+        }
         match phys {
             None => {
                 if str_of(src.get("kind")) == Some("virtual") {
@@ -896,63 +920,114 @@ pub fn with_column_constraints(meta: &Value, entity: &EntityMeta) -> Result<Valu
         fixed.insert("default_visible", Value::Bool(false));
     }
 
-    // pinned identity column — declared, or derived from display_field
-    let has_pin = columns.iter().any(|c| {
-        bool_of(c.get("sticky")) == Some(true) && bool_of(c.get("hideable")) == Some(false)
-    });
-    if !has_pin {
-        let Some(df) = &display_field else {
+    // RS-H6 item 5 — relation entities reshape the identity contract
+    // (column-constraints.ts:1198-1240): directed parent→child edges have no
+    // single-column identity — display_field/display_name are FORBIDDEN, the
+    // pinned-column requirement is EXEMPT, an authored pin throws, and every
+    // facet field must resolve to a SERVED column.
+    if let Some(rel) = entity.relation {
+        if display_field.is_some() {
             return Err(merge_error(
+                cls,
+                "relation entities never declare display_field —                  a directed parent→child edge has no single-column identity; the display is viewpoint-dependent (relation facet)"
+                    .to_string(),
+            ));
+        }
+        if str_of(authored.get("display_name")).is_some() {
+            return Err(merge_error(
+                cls,
+                "relation entities never declare display_name —                  a static template would fork the viewpoint-dependent display contract owned by the relation facet"
+                    .to_string(),
+            ));
+        }
+        let mut facet_keys: Vec<(&str, &str)> = vec![
+            ("parent_field", rel.parent_field),
+            ("child_field", rel.child_field),
+        ];
+        if let Some(t) = rel.type_field {
+            facet_keys.push(("type_field", t));
+        }
+        for (role, key) in &facet_keys {
+            if !columns
+                .iter()
+                .any(|c| c.get("key").and_then(Value::as_str) == Some(*key))
+            {
+                return Err(merge_error(
+                    cls,
+                    format!(
+                        "relation {role} \"{key}\" is not a served column —                          relation facet fields must resolve to served columns (never hidden:true, never absent)"
+                    ),
+                ));
+            }
+        }
+        if columns.iter().any(|c| {
+            bool_of(c.get("sticky")) == Some(true) && bool_of(c.get("hideable")) == Some(false)
+        }) {
+            return Err(merge_error(
+                cls,
+                "relation entities carry no pinned column —                  the edge's identity is composite and viewpoint-dependent"
+                    .to_string(),
+            ));
+        }
+    } else {
+        // pinned identity column — declared, or derived from display_field
+        let has_pin = columns.iter().any(|c| {
+            bool_of(c.get("sticky")) == Some(true) && bool_of(c.get("hideable")) == Some(false)
+        });
+        if !has_pin {
+            let Some(df) = &display_field else {
+                return Err(merge_error(
                 cls,
                 "no pinned column (sticky:true + hideable:false) and display_field is not declared — \
                  every entity needs at least one always-visible identity column"
                     .to_string(),
             ));
-        };
-        let df_idx = columns
-            .iter()
-            .position(|c| c.get("key").and_then(Value::as_str) == Some(df.as_str()));
-        let Some(df_idx) = df_idx else {
-            return Err(merge_error(
-                cls,
-                format!(
-                    "no pinned column (sticky:true + hideable:false) and display_field \"{df}\" names no served column — \
+            };
+            let df_idx = columns
+                .iter()
+                .position(|c| c.get("key").and_then(Value::as_str) == Some(df.as_str()));
+            let Some(df_idx) = df_idx else {
+                return Err(merge_error(
+                    cls,
+                    format!(
+                        "no pinned column (sticky:true + hideable:false) and display_field \"{df}\" names no served column — \
                      the pin cannot derive from a hidden/absent column"
-                ),
-            ));
-        };
-        let df_col = &columns[df_idx];
-        if df_col.get("key").and_then(Value::as_str) == uid.as_deref() {
-            return Err(merge_error(
-                cls,
-                format!(
-                    "display_field \"{df}\" is the uid — \
+                    ),
+                ));
+            };
+            let df_col = &columns[df_idx];
+            if df_col.get("key").and_then(Value::as_str) == uid.as_deref() {
+                return Err(merge_error(
+                    cls,
+                    format!(
+                        "display_field \"{df}\" is the uid — \
                      the uid is always user-toggleable and can never carry the pinned-identity contract; \
                      name a different display_field or pin another column explicitly"
-                ),
-            ));
-        }
-        if bool_of(df_col.get("hideable")) == Some(true)
-            || bool_of(df_col.get("sticky")) == Some(false)
-        {
-            let which = if bool_of(df_col.get("hideable")) == Some(true) {
-                "hideable:true"
-            } else {
-                "sticky:false"
-            };
-            return Err(merge_error(
-                cls,
-                format!(
-                    "display_field \"{df}\" is explicitly {which} — \
+                    ),
+                ));
+            }
+            if bool_of(df_col.get("hideable")) == Some(true)
+                || bool_of(df_col.get("sticky")) == Some(false)
+            {
+                let which = if bool_of(df_col.get("hideable")) == Some(true) {
+                    "hideable:true"
+                } else {
+                    "sticky:false"
+                };
+                return Err(merge_error(
+                    cls,
+                    format!(
+                        "display_field \"{df}\" is explicitly {which} — \
                      un-pinning the mandatory identity pin needs an explicit pinned column (sticky:true + hideable:false) declared elsewhere"
-                ),
-            ));
+                    ),
+                ));
+            }
+            let pinned = &mut columns[df_idx];
+            // overwrite-in-place semantics: sticky lands in place when authored,
+            // appends when absent — the upsert IS the reference mutation.
+            pinned.insert("sticky", Value::Bool(true));
+            pinned.insert("hideable", Value::Bool(false));
         }
-        let pinned = &mut columns[df_idx];
-        // overwrite-in-place semantics: sticky lands in place when authored,
-        // appends when absent — the upsert IS the reference mutation.
-        pinned.insert("sticky", Value::Bool(true));
-        pinned.insert("hideable", Value::Bool(false));
     }
 
     // display_field write contract — the user-authored identity is REQUIRED
