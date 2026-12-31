@@ -830,16 +830,24 @@ fn param_refs(params: &[Box<dyn ToSql + Sync + Send>]) -> Vec<&(dyn ToSql + Sync
 // ─── audit write ────────────────────────────────────────────────────────────
 
 /// Actor-name resolution for the audit snapshot — mirror of the reference
-/// resolveActorName (entity-service.ts:416-439): ONE truthful lookup per
+/// resolveActorName (entity-service.ts:419-457): ONE truthful lookup per
 /// actor per process lifetime — the snapshot freezes the name at write time
 /// by definition, so a cached resolution is never the wrong value for the
-/// attribution semantics. Non-uuid actors self-describe (system, migration-*,
-/// nats subjects — the raw value IS the name); uuid-shaped actors resolve
-/// through public.user_profiles.display_name; unresolved uuids cache as null
-/// (the read-path fallback belongs there — orphan actors stay orphans).
-/// The reference goes through the Repository projection machinery and its
-/// default deletedRecords:EXCLUDED — the direct query mirrors exactly that
-/// semantic content (deleted profiles never resolve).
+/// attribution semantics. `machine:<uuid>` actors resolve through
+/// public.machine_profiles.name — checked BEFORE the uuid test, exactly like
+/// the reference does (the machine rung of the ratified machine-identity
+/// contract, DECISIONS 2026-12-29). Non-uuid actors self-describe (system,
+/// migration-*, nats subjects — the raw value IS the name); uuid-shaped
+/// actors resolve through public.user_profiles.display_name; unresolved
+/// uuids cache as null (the read-path fallback belongs there — orphan actors
+/// stay orphans).
+/// The user lookup carries NO deleted filter — measured reference truth
+/// (RS-W73): the Repository default `deletedRecords:EXCLUDED` only fires
+/// when the entity meta declares a `deleted_at` column
+/// (query-builder.ts:386 hasDeletedAtColumn) and UserProfileRefEntity does
+/// NOT declare one, so the reference resolves soft-deleted users too.
+/// Attribution is frozen history: a user deleted AFTER the action keeps
+/// their name on the rows they wrote.
 fn actor_name_cache()
 -> &'static std::sync::RwLock<std::collections::HashMap<String, Option<String>>> {
     static CACHE: std::sync::OnceLock<
@@ -865,7 +873,23 @@ async fn resolve_actor_name(
                 c.is_ascii_hexdigit()
             }
         });
-    let name = if !uuid_shaped {
+    let name = if let Some(machine_uuid) = actor.strip_prefix("machine:") {
+        // the machine rung — exactly the reference order: the namespaced
+        // machine actor resolves through the platform machine registry BEFORE
+        // the uuid test; miss (revoked/hard-deleted machine) degrades to null.
+        // typed param, never a text cast — same driver-inference law as below.
+        let actor_uuid = uuid::Uuid::parse_str(machine_uuid).ok();
+        match conn
+            .query(
+                "SELECT name FROM public.machine_profiles WHERE uuid = $1",
+                &[&actor_uuid],
+            )
+            .await
+        {
+            Ok(rows) => rows.first().and_then(|r| r.get::<_, Option<String>>(0)),
+            Err(_) => None,
+        }
+    } else if !uuid_shaped {
         Some(actor.to_string())
     } else {
         // typed param, never a text cast: PG infers the parameter type from
@@ -874,7 +898,7 @@ async fn resolve_actor_name(
         let actor_uuid = uuid::Uuid::parse_str(actor).ok();
         match conn
             .query(
-                "SELECT display_name FROM public.user_profiles WHERE uuid = $1 AND deleted_at IS NULL",
+                "SELECT display_name FROM public.user_profiles WHERE uuid = $1",
                 &[&actor_uuid],
             )
             .await
