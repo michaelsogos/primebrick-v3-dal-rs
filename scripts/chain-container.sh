@@ -33,7 +33,19 @@ case "$WIN_ROOT" in
 esac
 
 IMAGE="${REPO_NAME}:dev"
+
+# Optional dedicated network + curated env forwarding (decimal: the spec-env
+# oracle — dev-stack start spec-env brings up spec-decimal-pg on
+# spec-decimal-net; PG parity tests are fail-closed without it).
+NETWORK_ARGS=()
+if [ -n "${CHAIN_NETWORK:-}" ]; then NETWORK_ARGS=(--network "$CHAIN_NETWORK"); fi
+ENV_ARGS=()
+if [ -n "${PBD_PG_CONNECTION:-}" ]; then ENV_ARGS=(-e "PBD_PG_CONNECTION=$PBD_PG_CONNECTION"); fi
 MSYS_NO_PATHCONV=1 docker run --rm \
+  --name "spec-rs-chain-${REPO_NAME}-$$" \
+  --label com.docker.compose.project=prime-bricks-specs \
+  ${NETWORK_ARGS[@]+"${NETWORK_ARGS[@]}"} \
+  ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} \
   -v "D:/git/primebrick:/ws" \
   -v primebrick-rs-cargo-registry:/usr/local/cargo/registry \
   -v primebrick-rs-cargo-git:/usr/local/cargo/git \
